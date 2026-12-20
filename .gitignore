@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+.DS_Store
+Thumbs.db

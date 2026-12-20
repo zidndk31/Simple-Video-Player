@@ -1,0 +1,976 @@
+use crate::ffmpeg::{build_atempo_filter, FfmpegTools, MediaInfo};
+use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink};
+use std::io::{BufRead, BufReader, Read};
+use std::process::Stdio;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_CHANNELS: u16 = 2;
+const AUDIO_CHUNK_FRAMES: usize = 2_048; // ~42.7 ms per chunk
+const MAX_DECODE_WIDTH: u32 = 1_280;
+const MAX_DECODE_HEIGHT: u32 = 720;
+
+/// Latest decoded RGBA frame ready for upload to an egui texture.
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Shared playback clock synchronized across video, audio, and UI threads.
+struct SharedClock {
+    playing: bool,
+    base_pos: f64,
+    anchor: Instant,
+    speed: f64,
+    duration: f64,
+}
+
+impl SharedClock {
+    fn new(duration: f64, speed: f64) -> Self {
+        Self {
+            playing: false,
+            base_pos: 0.0,
+            anchor: Instant::now(),
+            speed,
+            duration,
+        }
+    }
+
+    fn current_pos(&self) -> f64 {
+        let pos = if self.playing {
+            self.base_pos + self.anchor.elapsed().as_secs_f64() * self.speed
+        } else {
+            self.base_pos
+        };
+        if self.duration > 0.0 {
+            pos.clamp(0.0, self.duration)
+        } else {
+            pos.max(0.0)
+        }
+    }
+
+    fn pause(&mut self) {
+        if self.playing {
+            self.base_pos = self.current_pos();
+            self.playing = false;
+        }
+    }
+
+    fn play(&mut self) {
+        if !self.playing {
+            self.anchor = Instant::now();
+            self.playing = true;
+        }
+    }
+
+    fn reset_to(&mut self, pos: f64, playing: bool) {
+        self.base_pos = if self.duration > 0.0 {
+            pos.clamp(0.0, self.duration)
+        } else {
+            pos.max(0.0)
+        };
+        self.anchor = Instant::now();
+        self.playing = playing;
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        self.base_pos = self.current_pos();
+        self.anchor = Instant::now();
+        self.speed = speed;
+    }
+}
+
+/// Active decoding session tied to a single seek/speed origin.
+struct DecodeSession {
+    cancel: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
+    video_handle: Option<JoinHandle<()>>,
+    audio_handle: Option<JoinHandle<()>>,
+    sink: Option<Arc<Sink>>,
+}
+
+impl DecodeSession {
+    fn stop(mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
+        if let Some(handle) = self.video_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.audio_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// FFmpeg-backed audio/video playback engine.
+pub struct PlayerEngine {
+    tools: FfmpegTools,
+    media: Option<MediaInfo>,
+    clock: Arc<Mutex<SharedClock>>,
+    latest_frame: Arc<Mutex<Option<VideoFrame>>>,
+    session: Option<DecodeSession>,
+
+    // Persistent audio output stream (kept alive for the app lifetime).
+    _audio_stream: Option<OutputStream>,
+    audio_handle: Option<OutputStreamHandle>,
+    pub audio_available: bool,
+
+    // User playback settings.
+    playing: bool,
+    volume: f32,
+    muted: bool,
+    speed: f64,
+    looping: bool,
+    hw_accel: bool,
+    hw_backend: Arc<Mutex<Option<String>>>,
+    hw_error: Arc<Mutex<Option<String>>>,
+    hw_status_toast: Arc<Mutex<Option<String>>>,
+}
+
+impl PlayerEngine {
+    pub fn new(tools: FfmpegTools) -> Self {
+        let (audio_stream, audio_handle) = match OutputStream::try_default() {
+            Ok((stream, handle)) => (Some(stream), Some(handle)),
+            Err(_) => (None, None),
+        };
+        let audio_available = audio_handle.is_some();
+
+        Self {
+            tools,
+            media: None,
+            clock: Arc::new(Mutex::new(SharedClock::new(0.0, 1.0))),
+            latest_frame: Arc::new(Mutex::new(None)),
+            session: None,
+            _audio_stream: audio_stream,
+            audio_handle,
+            audio_available,
+            playing: false,
+            volume: 0.85,
+            muted: false,
+            speed: 1.0,
+            looping: false,
+            hw_accel: false,
+            hw_backend: Arc::new(Mutex::new(None)),
+            hw_error: Arc::new(Mutex::new(None)),
+            hw_status_toast: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn tools(&self) -> &FfmpegTools {
+        &self.tools
+    }
+
+    pub fn media(&self) -> Option<&MediaInfo> {
+        self.media.as_ref()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.looping
+    }
+
+    pub fn is_hw_accel(&self) -> bool {
+        self.hw_accel
+    }
+
+    pub fn hw_backend(&self) -> Option<String> {
+        self.hw_backend.lock().ok()?.clone()
+    }
+
+    pub fn hw_error(&self) -> Option<String> {
+        self.hw_error.lock().ok()?.clone()
+    }
+
+    pub fn take_hw_status_toast(&self) -> Option<String> {
+        self.hw_status_toast.lock().ok()?.take()
+    }
+
+    pub fn position(&self) -> f64 {
+        self.clock.lock().map(|c| c.current_pos()).unwrap_or(0.0)
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.media.as_ref().map(|m| m.duration).unwrap_or(0.0)
+    }
+
+    /// Take the newest decoded frame if one arrived since the last UI tick.
+    pub fn take_frame(&self) -> Option<VideoFrame> {
+        self.latest_frame.lock().ok()?.take()
+    }
+
+    /// Load a probed media file and immediately begin playback.
+    pub fn load(&mut self, media: MediaInfo, ctx: egui::Context) {
+        self.stop_session();
+        if let Ok(mut slot) = self.latest_frame.lock() {
+            *slot = None;
+        }
+        if let Ok(mut clock) = self.clock.lock() {
+            *clock = SharedClock::new(media.duration, self.speed);
+        }
+        self.media = Some(media);
+        self.playing = true;
+        self.start_session_at(0.0, true, ctx);
+    }
+
+    /// Toggle between playing and paused states.
+    pub fn toggle_play_pause(&mut self, ctx: egui::Context) {
+        if self.media.is_none() {
+            return;
+        }
+        if self.playing {
+            self.pause();
+        } else {
+            // If we reached the end, restart cleanly from 0.
+            let pos = self.position();
+            let dur = self.duration();
+            if dur > 0.0 && pos >= dur - 0.15 {
+                self.seek(0.0, true, ctx);
+            } else {
+                self.play();
+            }
+        }
+    }
+
+    pub fn play(&mut self) {
+        if self.media.is_none() || self.playing {
+            return;
+        }
+        self.playing = true;
+        if let Ok(mut clock) = self.clock.lock() {
+            clock.play();
+        }
+        if let Some(session) = &self.session {
+            if let Some(sink) = &session.sink {
+                sink.play();
+            }
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if !self.playing {
+            return;
+        }
+        self.playing = false;
+        if let Ok(mut clock) = self.clock.lock() {
+            clock.pause();
+        }
+        if let Some(session) = &self.session {
+            if let Some(sink) = &session.sink {
+                sink.pause();
+            }
+        }
+    }
+
+    /// Stop playback and rewind to the beginning.
+    pub fn stop(&mut self, ctx: egui::Context) {
+        if self.media.is_none() {
+            return;
+        }
+        self.playing = false;
+        self.start_session_at(0.0, false, ctx);
+    }
+
+    /// Seek to an absolute timestamp in seconds.
+    pub fn seek(&mut self, target_secs: f64, keep_playing: bool, ctx: egui::Context) {
+        if self.media.is_none() {
+            return;
+        }
+        let dur = self.duration();
+        let clamped = if dur > 0.0 {
+            target_secs.clamp(0.0, (dur - 0.05).max(0.0))
+        } else {
+            target_secs.max(0.0)
+        };
+        self.playing = keep_playing;
+        self.start_session_at(clamped, keep_playing, ctx);
+    }
+
+    /// Seek forward or backward relative to the current timestamp.
+    pub fn seek_relative(&mut self, delta_secs: f64, ctx: egui::Context) {
+        let target = self.position() + delta_secs;
+        let keep_playing = self.playing;
+        self.seek(target, keep_playing, ctx);
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if self.volume > 0.0 && self.muted {
+            self.muted = false;
+        }
+        self.apply_volume();
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.apply_volume();
+    }
+
+    pub fn set_looping(&mut self, looping: bool) {
+        self.looping = looping;
+    }
+
+    /// Enable or disable FFmpeg hardware-accelerated decoding with explicit backend probing.
+    pub fn set_hw_accel(&mut self, enabled: bool, ctx: egui::Context) {
+        if self.hw_accel == enabled {
+            return;
+        }
+        self.hw_accel = enabled;
+        if let Ok(mut b) = self.hw_backend.lock() {
+            *b = None;
+        }
+        if let Ok(mut e) = self.hw_error.lock() {
+            *e = None;
+        }
+        if let Ok(mut t) = self.hw_status_toast.lock() {
+            *t = None;
+        }
+        if self.media.is_some() {
+            let current_pos = self.position();
+            let keep_playing = self.playing;
+            self.start_session_at(current_pos, keep_playing, ctx);
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: f64, ctx: egui::Context) {
+        let clamped = speed.clamp(0.25, 4.0);
+        if (self.speed - clamped).abs() < 0.001 {
+            return;
+        }
+        let current_pos = self.position();
+        self.speed = clamped;
+        if let Ok(mut clock) = self.clock.lock() {
+            clock.set_speed(clamped);
+        }
+        if self.media.is_some() {
+            let keep_playing = self.playing;
+            self.start_session_at(current_pos, keep_playing, ctx);
+        }
+    }
+
+    /// Check for end-of-stream and handle looping or auto-pause.
+    pub fn update(&mut self, ctx: egui::Context) {
+        if !self.playing {
+            return;
+        }
+        let ended = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.ended.load(Ordering::Relaxed));
+        let dur = self.duration();
+        let pos = self.position();
+
+        if ended || (dur > 0.0 && pos >= dur - 0.05) {
+            if self.looping {
+                self.seek(0.0, true, ctx);
+            } else {
+                self.pause();
+                if let Ok(mut clock) = self.clock.lock() {
+                    clock.base_pos = dur;
+                }
+            }
+        }
+    }
+
+    fn apply_volume(&self) {
+        let gain = if self.muted { 0.0 } else { self.volume };
+        if let Some(session) = &self.session {
+            if let Some(sink) = &session.sink {
+                sink.set_volume(gain);
+            }
+        }
+    }
+
+    fn stop_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.stop();
+        }
+    }
+
+    fn start_session_at(&mut self, start_pos: f64, should_play: bool, ctx: egui::Context) {
+        self.stop_session();
+
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+
+        if let Ok(mut clock) = self.clock.lock() {
+            clock.reset_to(start_pos, should_play);
+            clock.speed = self.speed;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+
+        let (decode_w, decode_h) = media.decode_dimensions(MAX_DECODE_WIDTH, MAX_DECODE_HEIGHT);
+        let target_fps = media.fps.clamp(1.0, 60.0);
+        let speed = self.speed;
+        let hw_accel = self.hw_accel;
+        if let Ok(mut b) = self.hw_backend.lock() {
+            *b = None;
+        }
+        if let Ok(mut e) = self.hw_error.lock() {
+            *e = None;
+        }
+
+        // Spawn video decoding thread
+        let video_handle = {
+            let tools = self.tools.clone();
+            let path = media.path.clone();
+            let cancel = Arc::clone(&cancel);
+            let ended = Arc::clone(&ended);
+            let clock = Arc::clone(&self.clock);
+            let latest_frame = Arc::clone(&self.latest_frame);
+            let hw_backend = Arc::clone(&self.hw_backend);
+            let hw_error = Arc::clone(&self.hw_error);
+            let hw_status_toast = Arc::clone(&self.hw_status_toast);
+            let ctx = ctx.clone();
+
+            thread::spawn(move || {
+                run_video_decoder(
+                    tools,
+                    path,
+                    start_pos,
+                    decode_w,
+                    decode_h,
+                    target_fps,
+                    hw_accel,
+                    hw_backend,
+                    hw_error,
+                    hw_status_toast,
+                    cancel,
+                    ended,
+                    clock,
+                    latest_frame,
+                    ctx,
+                );
+            })
+        };
+
+        // Spawn audio decoding thread (if media has audio and host has audio output)
+        let (audio_handle, sink) = if media.has_audio {
+            if let Some(handle) = &self.audio_handle {
+                if let Ok(new_sink) = Sink::try_new(handle) {
+                    let gain = if self.muted { 0.0 } else { self.volume };
+                    new_sink.set_volume(gain);
+                    if !should_play {
+                        new_sink.pause();
+                    }
+                    let sink_arc = Arc::new(new_sink);
+                    let sink_for_thread = Arc::clone(&sink_arc);
+                    let tools = self.tools.clone();
+                    let path = media.path.clone();
+                    let cancel = Arc::clone(&cancel);
+
+                    let join = thread::spawn(move || {
+                        run_audio_decoder(tools, path, start_pos, speed, cancel, sink_for_thread);
+                    });
+
+                    (Some(join), Some(sink_arc))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        self.session = Some(DecodeSession {
+            cancel,
+            ended,
+            video_handle: Some(video_handle),
+            audio_handle,
+            sink,
+        });
+    }
+}
+
+impl Drop for PlayerEngine {
+    fn drop(&mut self) {
+        self.stop_session();
+    }
+}
+
+fn spawn_video_ffmpeg(
+    tools: &FfmpegTools,
+    path: &std::path::Path,
+    start_pos: f64,
+    width: u32,
+    height: u32,
+    target_fps: f64,
+    candidate: Option<&crate::ffmpeg::HwCandidate>,
+) -> std::io::Result<std::process::Child> {
+    let vf = format!("scale={width}:{height}:flags=bilinear,fps={target_fps:.3}");
+    let mut cmd = tools.command_ffmpeg();
+    cmd.args(["-hide_banner", "-loglevel", "warning"]);
+    if let Some(hw) = candidate {
+        cmd.args(["-hwaccel", &hw.backend]);
+        if let Some(dev) = &hw.device {
+            cmd.args(["-hwaccel_device", dev]);
+        }
+    }
+    cmd.args(["-ss", &format!("{start_pos:.3}")])
+        .arg("-i")
+        .arg(path)
+        .args(["-an", "-vf", &vf, "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+pub fn stderr_indicates_hw_fallback(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("device creation failed")
+        || lower.contains("no device available")
+        || lower.contains("hardware device setup failed")
+        || lower.contains("failed setup for format")
+        || lower.contains("falling back to software")
+        || lower.contains("auto hwaccel disabled")
+        || lower.contains("hwaccel initialisation returned error")
+        || lower.contains("cannot load libcuda")
+        || lower.contains("cannot load nvcuda")
+}
+
+fn spawn_stderr_monitor(
+    stderr: std::process::ChildStderr,
+) -> (Arc<AtomicBool>, Arc<Mutex<Option<String>>>, JoinHandle<()>) {
+    let hw_failed = Arc::new(AtomicBool::new(false));
+    let first_err = Arc::new(Mutex::new(None));
+    let hw_failed_cl = Arc::clone(&hw_failed);
+    let first_err_cl = Arc::clone(&first_err);
+
+    let handle = thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if stderr_indicates_hw_fallback(trimmed) {
+                hw_failed_cl.store(true, Ordering::Relaxed);
+                if let Ok(mut slot) = first_err_cl.lock() {
+                    if slot.is_none() {
+                        *slot = Some(trimmed.to_string());
+                    }
+                }
+            } else if first_err_cl.lock().is_ok_and(|s| s.is_none()) {
+                // Keep the first warning/error line as diagnostic context if FFmpeg exits early.
+                if let Ok(mut slot) = first_err_cl.lock() {
+                    *slot = Some(trimmed.to_string());
+                }
+            }
+        }
+    });
+
+    (hw_failed, first_err, handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_video_decoder(
+    tools: FfmpegTools,
+    path: std::path::PathBuf,
+    start_pos: f64,
+    width: u32,
+    height: u32,
+    target_fps: f64,
+    hw_accel: bool,
+    hw_backend: Arc<Mutex<Option<String>>>,
+    hw_error: Arc<Mutex<Option<String>>>,
+    hw_status_toast: Arc<Mutex<Option<String>>>,
+    cancel: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
+    clock: Arc<Mutex<SharedClock>>,
+    latest_frame: Arc<Mutex<Option<VideoFrame>>>,
+    ctx: egui::Context,
+) {
+    // Build ordered list of decode candidates: discrete-GPU-first HW backends, then CPU (None).
+    let mut candidates: Vec<Option<crate::ffmpeg::HwCandidate>> = if hw_accel {
+        tools.ordered_hw_candidates().into_iter().map(Some).collect()
+    } else {
+        Vec::new()
+    };
+    candidates.push(None);
+
+    let frame_size = (width as usize) * (height as usize) * 4;
+    let frame_interval = 1.0 / target_fps;
+    let mut failures: Vec<String> = Vec::new();
+
+    let mut active: Option<(
+        std::process::Child,
+        std::process::ChildStdout,
+        Option<JoinHandle<()>>,
+        Vec<u8>,
+        Option<crate::ffmpeg::HwCandidate>,
+    )> = None;
+
+    for candidate in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let cand_ref = candidate.as_ref();
+        let mut child = match spawn_video_ffmpeg(
+            &tools,
+            &path,
+            start_pos,
+            width,
+            height,
+            target_fps,
+            cand_ref,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(hw) = cand_ref {
+                    failures.push(format!("{}: {err}", hw.display_name));
+                }
+                continue;
+            }
+        };
+
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(hw) = cand_ref {
+                failures.push(format!("{}: no stdout pipe", hw.display_name));
+            }
+            continue;
+        };
+
+        let (stderr_failed, first_err, stderr_handle) = match child.stderr.take() {
+            Some(err_pipe) => {
+                let (f, e, h) = spawn_stderr_monitor(err_pipe);
+                (f, e, Some(h))
+            }
+            None => (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), None),
+        };
+
+        let mut first_buf = vec![0u8; frame_size];
+        let read_ok = read_exact_cancelable(&mut stdout, &mut first_buf, &cancel).is_ok();
+
+        if !read_ok || (cand_ref.is_some() && stderr_failed.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            if let Some(hw) = cand_ref {
+                let reason = first_err
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.clone())
+                    .unwrap_or_else(|| "initialization failed".to_string());
+                failures.push(format!("{}: {reason}", hw.display_name));
+                continue;
+            }
+            // CPU fallback also failed — nothing left to try.
+            break;
+        }
+
+        // Brief check to catch late fallback warnings right after frame 1.
+        if cand_ref.is_some() {
+            thread::sleep(Duration::from_millis(15));
+            if stderr_failed.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                if let Some(hw) = cand_ref {
+                    let reason = first_err
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.clone())
+                        .unwrap_or_else(|| "fell back to software".to_string());
+                    failures.push(format!("{}: {reason}", hw.display_name));
+                }
+                continue;
+            }
+        }
+
+        active = Some((child, stdout, stderr_handle, first_buf, candidate));
+        break;
+    }
+
+    let Some((mut child, mut stdout, stderr_handle, first_buf, chosen_backend)) = active else {
+        ended.store(true, Ordering::Relaxed);
+        ctx.request_repaint();
+        return;
+    };
+
+    // Publish confirmed decoder state (never claim HW unless an explicit backend truly succeeded).
+    match chosen_backend {
+        Some(hw) => {
+            let label = hw.display_name;
+            if let Ok(mut b) = hw_backend.lock() {
+                *b = Some(label.clone());
+            }
+            if let Ok(mut e) = hw_error.lock() {
+                *e = None;
+            }
+            if hw_accel {
+                if let Ok(mut t) = hw_status_toast.lock() {
+                    *t = Some(format!("HW Accel active: {label}"));
+                }
+            }
+        }
+        None => {
+            if let Ok(mut b) = hw_backend.lock() {
+                *b = None;
+            }
+            if hw_accel {
+                let reason = if failures.is_empty() {
+                    "No compatible HW backend found".to_string()
+                } else {
+                    failures.join(" | ")
+                };
+                if let Ok(mut e) = hw_error.lock() {
+                    *e = Some(reason);
+                }
+                if let Ok(mut t) = hw_status_toast.lock() {
+                    *t = Some("HW Accel unavailable — using CPU".to_string());
+                }
+            } else if let Ok(mut e) = hw_error.lock() {
+                *e = None;
+            }
+        }
+    }
+
+    // Show the very first decoded frame immediately (even when paused/stopped).
+    let mut frame_index: u64 = 1;
+    if let Ok(mut slot) = latest_frame.lock() {
+        *slot = Some(VideoFrame {
+            width,
+            height,
+            rgba: first_buf,
+        });
+    }
+    ctx.request_repaint();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let mut buf = vec![0u8; frame_size];
+        if read_exact_cancelable(&mut stdout, &mut buf, &cancel).is_err() {
+            break;
+        }
+
+        let pts = start_pos + (frame_index as f64) * frame_interval;
+        frame_index += 1;
+
+        // Synchronize frame presentation against the shared playback clock.
+        let mut drop_frame = false;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            let (is_playing, now_pos, speed) = match clock.lock() {
+                Ok(c) => (c.playing, c.current_pos(), c.speed),
+                Err(_) => break,
+            };
+
+            if !is_playing {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+
+            let diff = pts - now_pos;
+            if diff > 0.004 {
+                let sleep_secs = (diff / speed.max(0.25)).min(0.025);
+                thread::sleep(Duration::from_secs_f64(sleep_secs));
+            } else {
+                // Drop frame if we are significantly behind to catch up with audio.
+                if diff < -(frame_interval * 2.5) {
+                    drop_frame = true;
+                }
+                break;
+            }
+        }
+
+        if !drop_frame {
+            if let Ok(mut slot) = latest_frame.lock() {
+                *slot = Some(VideoFrame {
+                    width,
+                    height,
+                    rgba: buf,
+                });
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    if !cancel.load(Ordering::Relaxed) {
+        ended.store(true, Ordering::Relaxed);
+        ctx.request_repaint();
+    }
+}
+
+fn run_audio_decoder(
+    tools: FfmpegTools,
+    path: std::path::PathBuf,
+    start_pos: f64,
+    speed: f64,
+    cancel: Arc<AtomicBool>,
+    sink: Arc<Sink>,
+) {
+    let mut cmd = tools.command_ffmpeg();
+    cmd.args(["-hide_banner", "-loglevel", "error"])
+        .args(["-ss", &format!("{start_pos:.3}")])
+        .arg("-i")
+        .arg(&path)
+        .arg("-vn");
+
+    if (speed - 1.0).abs() > 0.001 {
+        cmd.args(["-af", &build_atempo_filter(speed)]);
+    }
+
+    cmd.args([
+        "-f",
+        "s16le",
+        "-ac",
+        &AUDIO_CHANNELS.to_string(),
+        "-ar",
+        &AUDIO_SAMPLE_RATE.to_string(),
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return;
+    };
+
+    let byte_chunk_len = AUDIO_CHUNK_FRAMES * (AUDIO_CHANNELS as usize) * 2;
+    let mut byte_buf = vec![0u8; byte_chunk_len];
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // Keep the audio queue short (~200ms) so pause and seek feel instantaneous.
+        while sink.len() >= 5 {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+
+        let mut total_read = 0;
+        while total_read < byte_buf.len() {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            match stdout.read(&mut byte_buf[total_read..]) {
+                Ok(0) => break,
+                Ok(n) => total_read += n,
+                Err(_) => {
+                    total_read = 0;
+                    break;
+                }
+            }
+        }
+
+        if total_read < 4 {
+            break;
+        }
+
+        let sample_count = total_read / 2;
+        let mut samples = Vec::with_capacity(sample_count);
+        for pair in byte_buf[..sample_count * 2].chunks_exact(2) {
+            samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+        }
+
+        let source = SamplesBuffer::new(AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, samples);
+        sink.append(source);
+
+        if total_read < byte_buf.len() {
+            break;
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn read_exact_cancelable(
+    reader: &mut impl Read,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<(), ()> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        match reader.read(&mut buf[offset..]) {
+            Ok(0) => return Err(()),
+            Ok(n) => offset += n,
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stderr_indicates_hw_fallback() {
+        assert!(stderr_indicates_hw_fallback("Device creation failed: -542398533."));
+        assert!(stderr_indicates_hw_fallback(
+            "No device available for decoder: device type d3d11va needed for codec h264."
+        ));
+        assert!(stderr_indicates_hw_fallback(
+            "[vist#0:0/h264] Hardware device setup failed for decoder: Generic error"
+        ));
+        assert!(stderr_indicates_hw_fallback("Auto hwaccel disabled: no device found."));
+        assert!(stderr_indicates_hw_fallback("Cannot load nvcuda.dll"));
+        assert!(!stderr_indicates_hw_fallback("frame= 120 fps=30 q=-0.0"));
+        assert!(!stderr_indicates_hw_fallback("deprecated pixel format used"));
+    }
+}

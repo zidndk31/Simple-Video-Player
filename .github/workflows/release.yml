@@ -1,0 +1,52 @@
+name: Release Windows Exe
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" .
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-video-player-windows-x64
+          path: target/release/simple-video-player.exe
+
+      - name: Create GitHub Release and attach exe
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/simple-video-player.exe
+          body: |
+            Rust + egui dark-mode mint-accent MP4 player (Windows x64).
+
+            ### 실행 전 준비 (Windows)
+            PowerShell에서 FFmpeg를 설치한 뒤 실행해 주세요:
+            ```powershell
+            winget install Gyan.FFmpeg
+            ```
+            (또는 `ffmpeg.exe`와 `ffprobe.exe`를 실행 파일과 같은 폴더에 두셔도 됩니다.)
