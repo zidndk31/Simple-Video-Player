@@ -8,10 +8,14 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+const PCI_VENDOR_INTEL: u32 = 0x8086;
+
 /// Hardware GPU adapter discovered via DXGI on Windows (ordered by dedicated VRAM descending).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuAdapter {
     pub index: u32,
+    pub vendor_id: u32,
     pub name: String,
     pub dedicated_vram_bytes: u64,
 }
@@ -36,15 +40,39 @@ pub struct FfmpegTools {
 
 impl FfmpegTools {
     /// Locate `ffmpeg` and `ffprobe`, checking beside the executable first, then `PATH`.
+    /// Runs binary verification, `-hwaccels`, and GPU discovery concurrently to minimize cold-start time.
     pub fn discover() -> Option<Self> {
-        let ffmpeg = find_binary("ffmpeg")?;
-        let ffprobe = find_binary("ffprobe")?;
-        let version = probe_version(&ffmpeg);
-        let hwaccels = probe_hwaccels(&ffmpeg);
-        let gpu_adapters = probe_gpu_adapters();
+        let (ffmpeg_cand, _) = candidate_binary("ffmpeg");
+        let (ffprobe_cand, ffprobe_is_local) = candidate_binary("ffprobe");
+
+        let (ffmpeg_ver, ffprobe_ok, hwaccels, gpu_adapters) = std::thread::scope(|s| {
+            let ver_job = s.spawn(|| probe_ffmpeg_binary_and_version(&ffmpeg_cand));
+            let probe_job = s.spawn(|| {
+                if ffprobe_is_local {
+                    true
+                } else {
+                    verify_binary(&ffprobe_cand)
+                }
+            });
+            let hw_job = s.spawn(|| probe_hwaccels(&ffmpeg_cand));
+            let adapters = probe_gpu_adapters();
+
+            (
+                ver_job.join().ok().flatten(),
+                probe_job.join().unwrap_or(false),
+                hw_job.join().unwrap_or_default(),
+                adapters,
+            )
+        });
+
+        let version = ffmpeg_ver?;
+        if !ffprobe_ok {
+            return None;
+        }
+
         Some(Self {
-            ffmpeg,
-            ffprobe,
+            ffmpeg: ffmpeg_cand,
+            ffprobe: ffprobe_cand,
             version,
             hwaccels,
             gpu_adapters,
@@ -86,10 +114,22 @@ fn build_hw_candidates(
     preferred: &[&str],
     adapters: &[GpuAdapter],
 ) -> Vec<HwCandidate> {
+    let has_vendor_info = adapters.iter().any(|a| a.vendor_id != 0);
+    let has_nvidia = adapters.iter().any(|a| a.vendor_id == PCI_VENDOR_NVIDIA);
+    let has_intel = adapters.iter().any(|a| a.vendor_id == PCI_VENDOR_INTEL);
+
     let mut candidates = Vec::new();
     for &name in preferred {
         if !available.iter().any(|a| a.eq_ignore_ascii_case(name)) {
             continue;
+        }
+        if has_vendor_info {
+            if name.eq_ignore_ascii_case("cuda") && !has_nvidia {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("qsv") && !has_intel {
+                continue;
+            }
         }
         let upper = name.to_ascii_uppercase();
         if (name == "d3d11va" || name == "dxva2") && !adapters.is_empty() {
@@ -246,6 +286,7 @@ fn probe_gpu_adapters() -> Vec<GpuAdapter> {
                 let name = String::from_utf16_lossy(&desc.description[..len]);
                 adapters.push(GpuAdapter {
                     index,
+                    vendor_id: desc.vendor_id,
                     name,
                     dedicated_vram_bytes: desc.dedicated_video_memory as u64,
                 });
@@ -276,58 +317,62 @@ fn sort_gpu_adapters(adapters: &mut [GpuAdapter]) {
     });
 }
 
-fn find_binary(name: &str) -> Option<PathBuf> {
+/// Resolve a candidate binary path without spawning a process yet.
+/// Returns `(path, true)` if a portable binary exists next to the executable, or `(exe_name, false)` for `PATH`.
+fn candidate_binary(name: &str) -> (PathBuf, bool) {
     let exe_name = if cfg!(windows) {
         format!("{name}.exe")
     } else {
         name.to_string()
     };
 
-    // 1. Check alongside the current executable (portable Windows installs).
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(dir) = current_exe.parent() {
             let candidate = dir.join(&exe_name);
             if candidate.is_file() {
-                return Some(candidate);
+                return (candidate, true);
             }
             let bin_candidate = dir.join("bin").join(&exe_name);
             if bin_candidate.is_file() {
-                return Some(bin_candidate);
+                return (bin_candidate, true);
             }
         }
     }
 
-    // 2. Fall back to PATH lookup.
-    let mut cmd = Command::new(&exe_name);
+    (PathBuf::from(exe_name), false)
+}
+
+fn verify_binary(binary: &Path) -> bool {
+    let mut cmd = Command::new(binary);
     cmd.arg("-version");
     configure_hidden(&mut cmd);
-    if cmd
-        .stdout(std::process::Stdio::null())
+    cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
-    {
-        return Some(PathBuf::from(exe_name));
-    }
-
-    None
 }
 
-fn probe_version(ffmpeg: &Path) -> Option<String> {
+/// Verify that `ffmpeg` runs and parse its short version string in a single process invocation.
+/// Returns `None` if `ffmpeg` cannot be executed, or `Some(version)` if it succeeded.
+fn probe_ffmpeg_binary_and_version(ffmpeg: &Path) -> Option<Option<String>> {
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-version");
     configure_hidden(&mut cmd);
     let output = cmd.output().ok()?;
-    let first_line = String::from_utf8_lossy(&output.stdout)
+    if !output.status.success() {
+        return None;
+    }
+    let short = String::from_utf8_lossy(&output.stdout)
         .lines()
-        .next()?
-        .to_string();
-    // Keep only "ffmpeg version X.Y.Z"
-    let short = first_line
-        .split_whitespace()
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" ");
+        .next()
+        .map(|first_line| {
+            first_line
+                .split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty());
     Some(short)
 }
 
@@ -381,29 +426,39 @@ pub struct MediaInfo {
 }
 
 impl MediaInfo {
-    /// Short resolution badge text like `1080p` or `720p`.
-    pub fn resolution_badge(&self) -> String {
-        match self.height {
-            2160.. => "4K".to_string(),
-            1440..=2159 => "1440p".to_string(),
-            1000..=1439 => "1080p".to_string(),
-            700..=999 => "720p".to_string(),
-            480..=699 => "480p".to_string(),
-            _ => format!("{}p", self.height),
+    /// Short resolution badge text like `4K`, `1080p`, or `720p` without heap allocation for standard tiers.
+    pub fn resolution_badge(&self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        if self.height >= 4320 || self.width >= 7680 {
+            Cow::Borrowed("8K")
+        } else if self.height >= 2160 || self.width >= 3840 {
+            Cow::Borrowed("4K")
+        } else {
+            match self.height {
+                1440..=2159 => Cow::Borrowed("1440p"),
+                1000..=1439 => Cow::Borrowed("1080p"),
+                700..=999 => Cow::Borrowed("720p"),
+                480..=699 => Cow::Borrowed("480p"),
+                _ => Cow::Owned(format!("{}p", self.height)),
+            }
         }
     }
 
-    /// Compute scaled output dimensions that fit within `max_w x max_h` while keeping aspect ratio.
+    /// Return native video dimensions when they fit within `max_w x max_h` (e.g. GPU max texture limit),
+    /// only scaling down proportionally when the source exceeds hardware limits.
     pub fn decode_dimensions(&self, max_w: u32, max_h: u32) -> (u32, u32) {
         if self.width == 0 || self.height == 0 {
             return (640, 360);
+        }
+        if self.width <= max_w && self.height <= max_h {
+            return (self.width, self.height);
         }
         let scale_w = max_w as f64 / self.width as f64;
         let scale_h = max_h as f64 / self.height as f64;
         let scale = scale_w.min(scale_h).min(1.0);
         let mut w = (self.width as f64 * scale).round() as u32;
         let mut h = (self.height as f64 * scale).round() as u32;
-        // Ensure even dimensions for clean scaling
+        // Ensure even dimensions when downscaling via FFmpeg scale filter
         w = (w & !1).max(2);
         h = (h & !1).max(2);
         (w, h)
@@ -744,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_and_order_hw_candidates_prefers_discrete_gpu() {
+    fn test_parse_and_order_hw_candidates_prefers_discrete_gpu_and_filters_vendors() {
         let sample = "\
 Hardware acceleration methods:
 vdpau
@@ -757,31 +812,58 @@ qsv
         let parsed = parse_hwaccels(sample);
         assert_eq!(parsed, vec!["vdpau", "cuda", "dxva2", "d3d11va", "qsv"]);
 
-        let mut adapters = vec![
+        // All-AMD system (0x1002): CUDA and QSV are skipped completely; dGPU (16 GB) comes first.
+        let mut amd_adapters = vec![
             GpuAdapter {
                 index: 0,
+                vendor_id: 0x1002,
                 name: "AMD Radeon(TM) Graphics".into(),
                 dedicated_vram_bytes: 512 * 1024 * 1024,
             },
             GpuAdapter {
                 index: 1,
-                name: "AMD Radeon RX 7800 XT".into(),
+                vendor_id: 0x1002,
+                name: "AMD Radeon RX 9070 XT".into(),
                 dedicated_vram_bytes: 16 * 1024 * 1024 * 1024,
             },
         ];
-        sort_gpu_adapters(&mut adapters);
-        assert_eq!(adapters[0].index, 1);
+        sort_gpu_adapters(&mut amd_adapters);
+        assert_eq!(amd_adapters[0].index, 1);
 
-        let candidates = build_hw_candidates(&parsed, &["cuda", "d3d11va", "dxva2", "qsv"], &adapters);
-        assert_eq!(candidates[0].backend, "cuda");
-        assert_eq!(candidates[0].device, None);
-        assert_eq!(candidates[1].backend, "d3d11va");
-        assert_eq!(candidates[1].device.as_deref(), Some("1"));
-        assert_eq!(candidates[1].display_name, "D3D11VA · Radeon RX 7800 XT");
-        assert_eq!(candidates[2].backend, "d3d11va");
-        assert_eq!(candidates[2].device.as_deref(), Some("0"));
-        assert_eq!(candidates[3].backend, "dxva2");
-        assert_eq!(candidates[3].device.as_deref(), Some("1"));
-        assert_eq!(candidates[5].backend, "qsv");
+        let amd_candidates =
+            build_hw_candidates(&parsed, &["cuda", "d3d11va", "dxva2", "qsv"], &amd_adapters);
+        assert_eq!(amd_candidates.len(), 4);
+        assert_eq!(amd_candidates[0].backend, "d3d11va");
+        assert_eq!(amd_candidates[0].device.as_deref(), Some("1"));
+        assert_eq!(amd_candidates[0].display_name, "D3D11VA · Radeon RX 9070 XT");
+        assert_eq!(amd_candidates[1].backend, "d3d11va");
+        assert_eq!(amd_candidates[1].device.as_deref(), Some("0"));
+        assert_eq!(amd_candidates[2].backend, "dxva2");
+        assert_eq!(amd_candidates[2].device.as_deref(), Some("1"));
+        assert_eq!(amd_candidates[3].backend, "dxva2");
+        assert_eq!(amd_candidates[3].device.as_deref(), Some("0"));
+
+        // Hybrid NVIDIA (0x10DE) + Intel (0x8086) system: CUDA and QSV are both retained.
+        let hybrid_adapters = vec![
+            GpuAdapter {
+                index: 1,
+                vendor_id: PCI_VENDOR_NVIDIA,
+                name: "NVIDIA GeForce RTX 4070".into(),
+                dedicated_vram_bytes: 12 * 1024 * 1024 * 1024,
+            },
+            GpuAdapter {
+                index: 0,
+                vendor_id: PCI_VENDOR_INTEL,
+                name: "Intel(R) UHD Graphics".into(),
+                dedicated_vram_bytes: 128 * 1024 * 1024,
+            },
+        ];
+        let hybrid_candidates = build_hw_candidates(
+            &parsed,
+            &["cuda", "d3d11va", "dxva2", "qsv"],
+            &hybrid_adapters,
+        );
+        assert_eq!(hybrid_candidates[0].backend, "cuda");
+        assert_eq!(hybrid_candidates.last().map(|c| c.backend.as_str()), Some("qsv"));
     }
 }

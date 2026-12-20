@@ -6,7 +6,7 @@ mod player;
 mod single_instance;
 mod theme;
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Layout, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use ffmpeg::{format_bitrate, format_bytes, format_time, probe_media, FfmpegTools};
 use player::PlayerEngine;
 use single_instance::SingleInstanceGuard;
@@ -19,6 +19,14 @@ const SPEED_MAX: f64 = 4.0;
 const SPEED_STEP: f64 = 0.1;
 const SUPPORTED_EXTENSIONS: [&str; 6] = ["mp4", "mkv", "mov", "avi", "webm", "m4v"];
 
+fn load_app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
     let instance_guard = match single_instance::acquire(initial_file.as_deref()) {
@@ -29,6 +37,7 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Simple Video Player")
+            .with_icon(load_app_icon())
             .with_inner_size([1120.0, 700.0])
             .with_min_inner_size([680.0, 440.0])
             .with_decorations(false)
@@ -260,18 +269,24 @@ impl VideoPlayerApp {
 
             if let Some(frame) = engine.take_frame() {
                 let size = [frame.width as usize, frame.height as usize];
-                let image = ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
+                let image_data = egui::ImageData::Color(std::sync::Arc::clone(&frame.image));
                 self.video_size = Vec2::new(frame.width as f32, frame.height as f32);
                 match self.texture.as_mut() {
-                    Some(tex) => tex.set(image, TextureOptions::LINEAR),
+                    Some(tex) if tex.size() == size => {
+                        tex.set_partial([0, 0], image_data, TextureOptions::LINEAR);
+                    }
+                    Some(tex) => {
+                        tex.set(image_data, TextureOptions::LINEAR);
+                    }
                     None => {
                         self.texture = Some(ctx.load_texture(
                             "video_frame",
-                            image,
+                            image_data,
                             TextureOptions::LINEAR,
                         ));
                     }
                 }
+                engine.recycle_frame(frame.image);
             }
             engine.is_playing()
         };
@@ -280,7 +295,9 @@ impl VideoPlayerApp {
             self.show_toast(msg);
         }
         if is_playing {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            // New video frames wake the UI immediately via `ctx.request_repaint()`;
+            // this fallback timer keeps the elapsed clock & scrubber moving between frames.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -1033,7 +1050,7 @@ impl VideoPlayerApp {
                 }
 
                 // Error banner overlay
-                if let Some(err) = self.error_message.clone() {
+                if let Some(err) = self.error_message.as_deref() {
                     let banner = Rect::from_center_size(
                         pos2(avail_rect.center().x, avail_rect.top() + 34.0),
                         vec2((avail_rect.width() - 48.0).min(560.0), 40.0),
