@@ -460,7 +460,11 @@ unsafe fn upload_yuv_planes(gl: &glow::Context, res: &mut GlResources, frame: &V
     let reallocate = res.allocated_size != [frame.width, frame.height];
 
     unsafe {
+        gl.active_texture(glow::TEXTURE0);
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        if res.use_r8 {
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        }
 
         upload_single_plane(
             gl,

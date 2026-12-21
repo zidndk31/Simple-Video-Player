@@ -625,7 +625,7 @@ impl VideoPlayerApp {
     }
 
     fn draw_info_panel(&mut self, ctx: &egui::Context) {
-        if !self.show_info {
+        if self.is_fullscreen || !self.show_info {
             return;
         }
         let media = self.engine.as_ref().and_then(|e| e.media().cloned());
@@ -768,7 +768,7 @@ impl VideoPlayerApp {
     }
 
     fn draw_bottom_controls(&mut self, ctx: &egui::Context) {
-        if self.engine.is_none() && self.discovering_ffmpeg.is_none() {
+        if self.is_fullscreen || (self.engine.is_none() && self.discovering_ffmpeg.is_none()) {
             return;
         }
         let (has_media, is_playing, is_muted, volume, speed, duration, current_pos) =
@@ -1132,7 +1132,12 @@ impl VideoPlayerApp {
                 } else {
                     let has_frame = self.yuv_renderer.lock().is_ok_and(|r| r.has_frame());
                     if has_frame {
-                        let target = fit_aspect_rect(avail_rect.shrink(6.0), self.video_size);
+                        let bounds = if self.is_fullscreen {
+                            avail_rect
+                        } else {
+                            avail_rect.shrink(6.0)
+                        };
+                        let target = fit_aspect_rect(bounds, self.video_size);
                         if target.width() > 1.0 && target.height() > 1.0 {
                             ui.painter().add(video_gl::build_paint_callback(
                                 target,

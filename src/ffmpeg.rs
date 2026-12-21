@@ -437,17 +437,19 @@ impl MediaInfo {
     /// Short resolution badge text like `4K`, `1080p`, or `720p` without heap allocation for standard tiers.
     pub fn resolution_badge(&self) -> std::borrow::Cow<'static, str> {
         use std::borrow::Cow;
-        if self.height >= 4320 || self.width >= 7680 {
+        let short_side = self.width.min(self.height);
+        let long_side = self.width.max(self.height);
+        if short_side >= 4320 || long_side >= 7680 {
             Cow::Borrowed("8K")
-        } else if self.height >= 2160 || self.width >= 3840 {
+        } else if short_side >= 2160 || long_side >= 3840 {
             Cow::Borrowed("4K")
         } else {
-            match self.height {
+            match short_side {
                 1440..=2159 => Cow::Borrowed("1440p"),
                 1000..=1439 => Cow::Borrowed("1080p"),
                 700..=999 => Cow::Borrowed("720p"),
                 480..=699 => Cow::Borrowed("480p"),
-                _ => Cow::Owned(format!("{}p", self.height)),
+                _ => Cow::Owned(format!("{short_side}p")),
             }
         }
     }
@@ -488,6 +490,16 @@ struct FfprobeFormat {
 }
 
 #[derive(Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStreamTags {
+    rotate: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
@@ -503,6 +515,26 @@ struct FfprobeStream {
     sample_rate: Option<String>,
     channels: Option<u32>,
     duration: Option<String>,
+    side_data_list: Option<Vec<FfprobeSideData>>,
+    tags: Option<FfprobeStreamTags>,
+}
+
+impl FfprobeStream {
+    /// Returns true if the stream carries a ±90° / ±270° rotation matrix or tag,
+    /// which causes FFmpeg's default `-autorotate` to swap output width and height.
+    fn swaps_display_dimensions(&self) -> bool {
+        let angle = self
+            .side_data_list
+            .as_deref()
+            .and_then(|list| list.iter().find_map(|sd| sd.rotation))
+            .or_else(|| {
+                self.tags
+                    .as_ref()
+                    .and_then(|t| t.rotate.as_deref())
+                    .and_then(|s| s.parse::<f64>().ok())
+            });
+        angle.is_some_and(|deg| (deg.round() as i32).rem_euclid(180) == 90)
+    }
 }
 
 /// Inspect a media file with `ffprobe`.
@@ -578,6 +610,14 @@ pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaInfo, String
         .map(|s| s.to_uppercase())
         .unwrap_or_else(|| "UNKNOWN".to_string());
 
+    let raw_w = video.width.unwrap_or(0);
+    let raw_h = video.height.unwrap_or(0);
+    let (width, height) = if video.swaps_display_dimensions() {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+
     Ok(MediaInfo {
         path: path.to_path_buf(),
         file_name,
@@ -585,8 +625,8 @@ pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaInfo, String
         file_size,
         duration,
         bit_rate,
-        width: video.width.unwrap_or(0),
-        height: video.height.unwrap_or(0),
+        width,
+        height,
         fps,
         video_codec: video
             .codec_name
@@ -1179,6 +1219,31 @@ mod tests {
         assert!((kfs[0] - 0.0).abs() < 1e-3);
         assert!((kfs[1] - 1.0).abs() < 1e-3);
         assert!((kfs[2] - 2.0).abs() < 1e-3);
+
+        // Verify 90-degree Display Matrix rotation swaps probed display dimensions to match FFmpeg's autorotate.
+        let rot_sample = std::env::temp_dir().join("simple_video_player_rot90_test.mp4");
+        let rot_status = tools
+            .command_ffmpeg()
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-display_rotation:v:0",
+                "90",
+                "-i",
+            ])
+            .arg(&gop_sample)
+            .args(["-c", "copy"])
+            .arg(&rot_sample)
+            .status()
+            .expect("ffmpeg failed to tag rotated mp4");
+        assert!(rot_status.success());
+
+        let rot_info = probe_media(&tools, &rot_sample).expect("probe_media failed on rotated mp4");
+        assert_eq!((rot_info.width, rot_info.height), (180, 320));
+
+        let _ = std::fs::remove_file(&rot_sample);
         let _ = std::fs::remove_file(&gop_sample);
     }
 
