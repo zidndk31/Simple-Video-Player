@@ -61,15 +61,19 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(VideoPlayerApp::new(
                 initial_file,
                 instance_guard,
+                cc.egui_ctx.clone(),
                 cc.gl.as_ref(),
             )))
         }),
     )
 }
 
+type DiscoverySlot = Arc<Mutex<Option<Option<FfmpegTools>>>>;
+
 struct VideoPlayerApp {
     instance_guard: SingleInstanceGuard,
     engine: Option<PlayerEngine>,
+    discovering_ffmpeg: Option<DiscoverySlot>,
     yuv_renderer: Arc<Mutex<YuvGlRenderer>>,
     video_size: Vec2,
 
@@ -90,16 +94,32 @@ struct VideoPlayerApp {
     cached_dur_text: String,
 }
 
+fn spawn_ffmpeg_discovery(ctx: egui::Context) -> DiscoverySlot {
+    let slot: DiscoverySlot = Arc::new(Mutex::new(None));
+    let slot_bg = Arc::clone(&slot);
+    let _ = std::thread::Builder::new()
+        .name("svp-ffmpeg-discover".into())
+        .spawn(move || {
+            let found = FfmpegTools::discover();
+            if let Ok(mut guard) = slot_bg.lock() {
+                *guard = Some(found);
+            }
+            ctx.request_repaint();
+        });
+    slot
+}
+
 impl VideoPlayerApp {
     fn new(
         initial_file: Option<PathBuf>,
         instance_guard: SingleInstanceGuard,
+        ctx: egui::Context,
         gl: Option<&Arc<eframe::glow::Context>>,
     ) -> Self {
-        let engine = FfmpegTools::discover().map(PlayerEngine::new);
         Self {
             instance_guard,
-            engine,
+            engine: None,
+            discovering_ffmpeg: Some(spawn_ffmpeg_discovery(ctx)),
             yuv_renderer: YuvGlRenderer::new(gl),
             video_size: Vec2::ZERO,
             show_info: false,
@@ -114,6 +134,20 @@ impl VideoPlayerApp {
             cached_pos_text: "00:00".to_string(),
             cached_dur_secs: 0,
             cached_dur_text: "00:00".to_string(),
+        }
+    }
+
+    fn poll_ffmpeg_discovery(&mut self) {
+        let result = self
+            .discovering_ffmpeg
+            .as_ref()
+            .and_then(|slot| slot.lock().ok()?.take());
+        if let Some(found) = result {
+            self.discovering_ffmpeg = None;
+            if let Some(tools) = found {
+                self.engine = Some(PlayerEngine::new(tools));
+                self.error_message = None;
+            }
         }
     }
 
@@ -134,7 +168,10 @@ impl VideoPlayerApp {
         self.toast_text = Some((msg.into(), Instant::now()));
     }
 
-    fn retry_detect_ffmpeg(&mut self) {
+    fn retry_detect_ffmpeg(&mut self, ctx: &egui::Context) {
+        if self.discovering_ffmpeg.is_some() {
+            return;
+        }
         if let Some(tools) = FfmpegTools::discover() {
             self.engine = Some(PlayerEngine::new(tools));
             self.error_message = None;
@@ -144,6 +181,7 @@ impl VideoPlayerApp {
                 "FFmpeg / FFprobe not found on PATH or beside the executable.".to_string(),
             );
         }
+        ctx.request_repaint();
     }
 
     fn open_file_dialog(&mut self, ctx: &egui::Context) {
@@ -157,6 +195,10 @@ impl VideoPlayerApp {
     }
 
     fn load_path(&mut self, path: &Path, ctx: &egui::Context) {
+        if self.engine.is_none() && self.discovering_ffmpeg.is_some() {
+            self.pending_initial_file = Some(path.to_path_buf());
+            return;
+        }
         let Some(engine) = self.engine.as_mut() else {
             self.error_message = Some(
                 "FFmpeg is required to open videos. Install FFmpeg and click Retry.".to_string(),
@@ -312,7 +354,9 @@ impl VideoPlayerApp {
         }
 
         let media_info = self.engine.as_ref().and_then(|e| e.media().cloned());
-        let ffmpeg_ok = self.engine.is_some();
+        let is_discovering = self.discovering_ffmpeg.is_some();
+        let ffmpeg_ok = self.engine.is_some() || is_discovering;
+        let controls_enabled = self.engine.is_some();
         let is_looping = self.engine.as_ref().is_some_and(|e| e.is_looping());
         let is_hw_accel = self.engine.as_ref().is_some_and(|e| e.is_hw_accel());
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -435,29 +479,8 @@ impl VideoPlayerApp {
                             .map(|m| m.file_name.as_str())
                             .unwrap_or("Simple Video Player");
 
-                        let right_reserve = 280.0_f32;
-                        let max_title_w = (ui.available_width() - right_reserve).max(70.0);
-                        ui.add_sized(
-                            [max_title_w.min(260.0), 22.0],
-                            egui::Label::new(
-                                egui::RichText::new(title)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(Palette::TEXT_PRIMARY),
-                            )
-                            .truncate(),
-                        );
-
-                        if ui.available_width() > right_reserve + 150.0 {
-                            if let Some(info) = &media_info {
-                                draw_pill(ui, &info.resolution_badge(), Palette::MINT);
-                                draw_pill(ui, &info.video_codec, Palette::TEXT_MUTED);
-                                if let Some(ac) = &info.audio_codec {
-                                    draw_pill(ui, ac, Palette::TEXT_MUTED);
-                                }
-                            }
-                        }
-
+                        // Lay out right-side controls & media codec badges first so the title
+                        // automatically expands across the entire remaining space without a narrow cap.
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -474,7 +497,8 @@ impl VideoPlayerApp {
                                 action_toggle_info = true;
                             }
 
-                            let hw_resp = draw_toggle_pill(ui, "HW", is_hw_accel, ffmpeg_ok);
+                            let hw_resp =
+                                draw_toggle_pill(ui, "HW", is_hw_accel, controls_enabled);
                             let hw_resp = hw_resp.on_hover_ui(|ui| {
                                 if is_hw_accel {
                                     let backend =
@@ -499,7 +523,8 @@ impl VideoPlayerApp {
                                 action_toggle_hw = true;
                             }
 
-                            let loop_resp = draw_toggle_pill(ui, "Loop", is_looping, ffmpeg_ok);
+                            let loop_resp =
+                                draw_toggle_pill(ui, "Loop", is_looping, controls_enabled);
                             if loop_resp
                                 .on_hover_text(if is_looping {
                                     "Loop Playback: On"
@@ -510,6 +535,40 @@ impl VideoPlayerApp {
                             {
                                 action_toggle_loop = true;
                             }
+
+                            // Media resolution & codec pills docked neatly right next to the toggles
+                            // (drawn in right-to-left order so left-to-right visual order stays: 4K | H264 | AAC).
+                            if let Some(info) = &media_info {
+                                if ui.available_width() > 240.0 {
+                                    ui.add_space(4.0);
+                                    if let Some(ac) = &info.audio_codec {
+                                        draw_pill(ui, ac, Palette::TEXT_MUTED);
+                                    }
+                                    draw_pill(ui, &info.video_codec, Palette::TEXT_MUTED);
+                                    draw_pill(ui, &info.resolution_badge(), Palette::MINT);
+                                }
+                            }
+
+                            // Title anchored flush to the left (right beside the play emblem),
+                            // spanning the entire remaining width up to the codec badges.
+                            let rem = ui.available_rect_before_wrap();
+                            let title_rect = Rect::from_min_max(
+                                rem.min,
+                                pos2((rem.right() - 8.0).max(rem.left() + 40.0), rem.max.y),
+                            );
+                            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_rect), |ui| {
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(title)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(Palette::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
                         });
                     });
                 });
@@ -709,20 +768,28 @@ impl VideoPlayerApp {
     }
 
     fn draw_bottom_controls(&mut self, ctx: &egui::Context) {
-        let Some(engine) = self.engine.as_ref() else {
+        if self.engine.is_none() && self.discovering_ffmpeg.is_none() {
             return;
-        };
-        let has_media = engine.media().is_some();
-        let is_playing = engine.is_playing();
-        let is_muted = engine.is_muted();
-        let volume = engine.volume();
-        let speed = engine.speed();
-        let duration = engine.duration();
-        let current_pos = if self.dragging_seek {
-            self.seek_preview_secs
-        } else {
-            engine.position()
-        };
+        }
+        let (has_media, is_playing, is_muted, volume, speed, duration, current_pos) =
+            if let Some(engine) = self.engine.as_ref() {
+                let pos = if self.dragging_seek {
+                    self.seek_preview_secs
+                } else {
+                    engine.position()
+                };
+                (
+                    engine.media().is_some(),
+                    engine.is_playing(),
+                    engine.is_muted(),
+                    engine.volume(),
+                    engine.speed(),
+                    engine.duration(),
+                    pos,
+                )
+            } else {
+                (false, false, false, 0.85_f32, 1.0_f64, 0.0_f64, 0.0_f64)
+            };
 
         let mut action_toggle_play = false;
         let mut action_stop = false;
@@ -1042,7 +1109,8 @@ impl VideoPlayerApp {
     fn draw_video_viewport(&mut self, ctx: &egui::Context) {
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let has_media = self.engine.as_ref().is_some_and(|e| e.media().is_some());
-        let ffmpeg_ok = self.engine.is_some();
+        let is_discovering = self.discovering_ffmpeg.is_some();
+        let ffmpeg_ok = self.engine.is_some() || is_discovering;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Palette::CANVAS_BG))
@@ -1050,7 +1118,15 @@ impl VideoPlayerApp {
                 let avail_rect = ui.available_rect_before_wrap();
 
                 if !ffmpeg_ok {
-                    self.draw_ffmpeg_missing_state(ui, avail_rect);
+                    self.draw_ffmpeg_missing_state(ui, avail_rect, ctx);
+                } else if is_discovering && self.pending_initial_file.is_some() {
+                    ui.painter().text(
+                        avail_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Loading video frame…",
+                        FontId::proportional(14.0),
+                        Palette::TEXT_MUTED,
+                    );
                 } else if !has_media {
                     self.draw_empty_state(ui, avail_rect, ctx);
                 } else {
@@ -1266,7 +1342,7 @@ impl VideoPlayerApp {
         }
     }
 
-    fn draw_ffmpeg_missing_state(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    fn draw_ffmpeg_missing_state(&mut self, ui: &mut egui::Ui, rect: Rect, ctx: &egui::Context) {
         let card_rect = Rect::from_center_size(rect.center(), vec2(440.0, 230.0));
         ui.painter()
             .rect_filled(card_rect, CornerRadius::same(18), Palette::SURFACE);
@@ -1325,17 +1401,20 @@ impl VideoPlayerApp {
             Palette::INK_ON_MINT,
         );
         if resp.clicked() {
-            self.retry_detect_ffmpeg();
+            self.retry_detect_ffmpeg(ctx);
         }
     }
 }
 
 impl eframe::App for VideoPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_ffmpeg_discovery();
         self.handle_ipc_messages(ctx);
 
-        if let Some(path) = self.pending_initial_file.take() {
-            self.load_path(&path, ctx);
+        if self.discovering_ffmpeg.is_none() {
+            if let Some(path) = self.pending_initial_file.take() {
+                self.load_path(&path, ctx);
+            }
         }
 
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));

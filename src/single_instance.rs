@@ -11,8 +11,8 @@ use std::time::Duration;
 
 const APP_TAG: &str = "simple-video-player";
 const HELLO_PREFIX: &str = "SVP ";
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(180);
-const IO_TIMEOUT: Duration = Duration::from_millis(500);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(60);
+const IO_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Message sent from a secondary launch to the already-running primary instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,8 +114,18 @@ fn acquire_with_port_file(port_file: &Path, initial_file: Option<&Path>) -> Acqu
 
     // 2. Try to become the primary instance with a tiny lock-file race guard.
     let lock_file = port_file.with_extension("lock");
+    if let Ok(meta) = fs::metadata(&lock_file) {
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3));
+        if is_stale {
+            let _ = fs::remove_file(&lock_file);
+        }
+    }
     let mut created_lock = false;
-    for _ in 0..3 {
+    for _ in 0..2 {
         if OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -126,7 +136,7 @@ fn acquire_with_port_file(port_file: &Path, initial_file: Option<&Path>) -> Acqu
             break;
         }
         // Another instance might be finishing startup right now — wait briefly and retry forwarding.
-        thread::sleep(Duration::from_millis(60));
+        thread::sleep(Duration::from_millis(30));
         if let Some(port) = read_port_file(port_file) {
             if try_forward(port, initial_file) {
                 return AcquireResult::ForwardedToExisting;

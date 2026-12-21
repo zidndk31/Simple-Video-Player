@@ -234,7 +234,9 @@ pub struct PlayerEngine {
     last_seek_spawn: Option<Instant>,
     pending_seek: Option<PendingSeek>,
 
-    // Persistent audio output stream (kept alive for the app lifetime).
+    // Persistent audio output stream initialized lazily on first media with audio,
+    // avoiding cold-start WASAPI / Bluetooth / HDMI device wake-up stalls before the window opens.
+    audio_init_attempted: bool,
     _audio_stream: Option<OutputStream>,
     audio_handle: Option<OutputStreamHandle>,
     pub audio_available: bool,
@@ -254,12 +256,6 @@ pub struct PlayerEngine {
 
 impl PlayerEngine {
     pub fn new(tools: FfmpegTools) -> Self {
-        let (audio_stream, audio_handle) = match OutputStream::try_default() {
-            Ok((stream, handle)) => (Some(stream), Some(handle)),
-            Err(_) => (None, None),
-        };
-        let audio_available = audio_handle.is_some();
-
         Self {
             tools,
             media: None,
@@ -269,9 +265,10 @@ impl PlayerEngine {
             session: None,
             last_seek_spawn: None,
             pending_seek: None,
-            _audio_stream: audio_stream,
-            audio_handle,
-            audio_available,
+            audio_init_attempted: false,
+            _audio_stream: None,
+            audio_handle: None,
+            audio_available: true,
             playing: false,
             volume: 0.85,
             muted: false,
@@ -282,6 +279,23 @@ impl PlayerEngine {
             hw_backend: Arc::new(Mutex::new(None)),
             hw_error: Arc::new(Mutex::new(None)),
             hw_status_toast: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn ensure_audio_output(&mut self) {
+        if self.audio_init_attempted {
+            return;
+        }
+        self.audio_init_attempted = true;
+        match OutputStream::try_default() {
+            Ok((stream, handle)) => {
+                self._audio_stream = Some(stream);
+                self.audio_handle = Some(handle);
+                self.audio_available = true;
+            }
+            Err(_) => {
+                self.audio_available = false;
+            }
         }
     }
 
@@ -675,6 +689,9 @@ impl PlayerEngine {
 
         // Spawn audio decoding thread first (if media has audio and host has audio output)
         // so we know whether the first audio chunk or the first video frame anchors the clock.
+        if media.has_audio {
+            self.ensure_audio_output();
+        }
         let (audio_handle, sink) = if media.has_audio {
             if let Some(handle) = &self.audio_handle {
                 if let Ok(new_sink) = Sink::try_new(handle) {
