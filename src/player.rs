@@ -212,6 +212,17 @@ impl DecodeSession {
     }
 }
 
+const SEEK_COOLDOWN: Duration = Duration::from_millis(85);
+const MAX_RELATIVE_KEYFRAME_SNAP_SECS: f64 = 4.0;
+const MAX_ABSOLUTE_KEYFRAME_SNAP_SECS: f64 = 1.5;
+
+#[derive(Clone, Copy, Debug)]
+struct PendingSeek {
+    pos: f64,
+    keep_playing: bool,
+    fast_keyframe: bool,
+}
+
 /// FFmpeg-backed audio/video playback engine.
 pub struct PlayerEngine {
     tools: FfmpegTools,
@@ -220,6 +231,8 @@ pub struct PlayerEngine {
     latest_frame: Arc<Mutex<Option<VideoFrame>>>,
     frame_pool: FramePool,
     session: Option<DecodeSession>,
+    last_seek_spawn: Option<Instant>,
+    pending_seek: Option<PendingSeek>,
 
     // Persistent audio output stream (kept alive for the app lifetime).
     _audio_stream: Option<OutputStream>,
@@ -254,6 +267,8 @@ impl PlayerEngine {
             latest_frame: Arc::new(Mutex::new(None)),
             frame_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_POOLED_FRAMES))),
             session: None,
+            last_seek_spawn: None,
+            pending_seek: None,
             _audio_stream: audio_stream,
             audio_handle,
             audio_available,
@@ -280,6 +295,10 @@ impl PlayerEngine {
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn has_pending_seek(&self) -> bool {
+        self.pending_seek.is_some()
     }
 
     pub fn volume(&self) -> f32 {
@@ -334,6 +353,8 @@ impl PlayerEngine {
 
     /// Load a probed media file and immediately begin playback.
     pub fn load(&mut self, media: MediaInfo, ctx: egui::Context) {
+        self.pending_seek = None;
+        self.last_seek_spawn = None;
         self.stop_session(false);
         if let Ok(mut slot) = self.latest_frame.lock() {
             *slot = None;
@@ -353,9 +374,10 @@ impl PlayerEngine {
         if let Ok(mut clock) = self.clock.lock() {
             *clock = SharedClock::new(media.duration, self.speed);
         }
+        let fast_start = !media.keyframes.is_empty();
         self.media = Some(Arc::new(media));
         self.playing = true;
-        self.start_session_at(0.0, true, ctx);
+        self.start_session_at_with_mode(0.0, true, fast_start, ctx);
     }
 
     /// Toggle between playing and paused states.
@@ -382,6 +404,10 @@ impl PlayerEngine {
             return;
         }
         self.playing = true;
+        if let Some(pending) = self.pending_seek.as_mut() {
+            pending.keep_playing = true;
+            return;
+        }
         if let Ok(mut clock) = self.clock.lock() {
             clock.play();
         }
@@ -397,6 +423,9 @@ impl PlayerEngine {
             return;
         }
         self.playing = false;
+        if let Some(pending) = self.pending_seek.as_mut() {
+            pending.keep_playing = false;
+        }
         if let Ok(mut clock) = self.clock.lock() {
             clock.pause();
         }
@@ -409,33 +438,78 @@ impl PlayerEngine {
 
     /// Stop playback and rewind to the beginning.
     pub fn stop(&mut self, ctx: egui::Context) {
-        if self.media.is_none() {
+        let Some(media) = &self.media else {
             return;
-        }
+        };
+        self.pending_seek = None;
         self.playing = false;
-        self.start_session_at(0.0, false, ctx);
+        let fast = !media.keyframes.is_empty();
+        self.start_session_at_with_mode(0.0, false, fast, ctx);
     }
 
-    /// Seek to an absolute timestamp in seconds.
+    /// Seek to an absolute timestamp in seconds (timeline click/scrub).
     pub fn seek(&mut self, target_secs: f64, keep_playing: bool, ctx: egui::Context) {
-        if self.media.is_none() {
+        let current = self.position();
+        self.dispatch_seek(current, target_secs, None, keep_playing, ctx);
+    }
+
+    /// Seek forward or backward relative to the current timestamp (`← / →` or `<< / >>`).
+    pub fn seek_relative(&mut self, delta_secs: f64, ctx: egui::Context) {
+        let current = self.position();
+        let target = current + delta_secs;
+        let keep_playing = self.playing;
+        self.dispatch_seek(current, target, Some(delta_secs), keep_playing, ctx);
+    }
+
+    fn dispatch_seek(
+        &mut self,
+        current_pos: f64,
+        target_secs: f64,
+        direction_hint: Option<f64>,
+        keep_playing: bool,
+        ctx: egui::Context,
+    ) {
+        let Some(media) = &self.media else {
             return;
-        }
-        let dur = self.duration();
+        };
+        let dur = media.duration;
         let clamped = if dur > 0.0 {
             target_secs.clamp(0.0, (dur - 0.05).max(0.0))
         } else {
             target_secs.max(0.0)
         };
-        self.playing = keep_playing;
-        self.start_session_at(clamped, keep_playing, ctx);
-    }
+        let (effective_pos, fast_keyframe) =
+            resolve_seek_target(&media.keyframes, current_pos, clamped, direction_hint, dur);
 
-    /// Seek forward or backward relative to the current timestamp.
-    pub fn seek_relative(&mut self, delta_secs: f64, ctx: egui::Context) {
-        let target = self.position() + delta_secs;
-        let keep_playing = self.playing;
-        self.seek(target, keep_playing, ctx);
+        self.playing = keep_playing;
+
+        let can_spawn_now = self
+            .last_seek_spawn
+            .is_none_or(|t| t.elapsed() >= SEEK_COOLDOWN);
+
+        if can_spawn_now {
+            self.pending_seek = None;
+            self.last_seek_spawn = Some(Instant::now());
+            self.start_session_at_with_mode(effective_pos, keep_playing, fast_keyframe, ctx);
+        } else {
+            // Coalesce rapid consecutive key taps: update the timeline position immediately
+            // and silence stale audio while waiting a few ms for the final target.
+            if let Ok(mut clock) = self.clock.lock() {
+                clock.reset_to(effective_pos, false);
+                clock.speed = self.speed;
+            }
+            if let Some(session) = &self.session {
+                if let Some(sink) = &session.sink {
+                    sink.pause();
+                }
+            }
+            self.pending_seek = Some(PendingSeek {
+                pos: effective_pos,
+                keep_playing,
+                fast_keyframe,
+            });
+            ctx.request_repaint();
+        }
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -461,6 +535,7 @@ impl PlayerEngine {
             return;
         }
         self.hw_accel = enabled;
+        self.pending_seek = None;
         if let Ok(mut cache) = self.hw_cache.lock() {
             *cache = HwProbeCache::Unprobed;
         }
@@ -476,7 +551,7 @@ impl PlayerEngine {
         if self.media.is_some() {
             let current_pos = self.position();
             let keep_playing = self.playing;
-            self.start_session_at(current_pos, keep_playing, ctx);
+            self.start_session_at_with_mode(current_pos, keep_playing, false, ctx);
         }
     }
 
@@ -487,17 +562,35 @@ impl PlayerEngine {
         }
         let current_pos = self.position();
         self.speed = clamped;
+        self.pending_seek = None;
         if let Ok(mut clock) = self.clock.lock() {
             clock.set_speed(clamped);
         }
         if self.media.is_some() {
             let keep_playing = self.playing;
-            self.start_session_at(current_pos, keep_playing, ctx);
+            self.start_session_at_with_mode(current_pos, keep_playing, false, ctx);
         }
     }
 
-    /// Check for end-of-stream and handle looping or auto-pause.
+    /// Flush any coalesced seek and check for end-of-stream looping / auto-pause.
     pub fn update(&mut self, ctx: egui::Context) {
+        if let Some(pending) = self.pending_seek {
+            let ready = self
+                .last_seek_spawn
+                .is_none_or(|t| t.elapsed() >= SEEK_COOLDOWN);
+            if ready {
+                self.pending_seek = None;
+                self.last_seek_spawn = Some(Instant::now());
+                self.start_session_at_with_mode(
+                    pending.pos,
+                    pending.keep_playing,
+                    pending.fast_keyframe,
+                    ctx,
+                );
+            }
+            return;
+        }
+
         if !self.playing {
             return;
         }
@@ -535,7 +628,13 @@ impl PlayerEngine {
         }
     }
 
-    fn start_session_at(&mut self, start_pos: f64, should_play: bool, ctx: egui::Context) {
+    fn start_session_at_with_mode(
+        &mut self,
+        start_pos: f64,
+        should_play: bool,
+        fast_keyframe: bool,
+        ctx: egui::Context,
+    ) {
         self.stop_session(false);
 
         let Some(media) = self.media.as_ref().map(Arc::clone) else {
@@ -639,6 +738,7 @@ impl PlayerEngine {
                     tools,
                     path,
                     start_pos,
+                    fast_keyframe,
                     decode_w,
                     decode_h,
                     needs_scale,
@@ -678,6 +778,90 @@ impl Drop for PlayerEngine {
     }
 }
 
+/// Snap a seek target to a nearby video keyframe (if available) so FFmpeg can jump directly to an
+/// I-frame with `-noaccurate_seek` while keeping audio and the UI clock 100% synchronized.
+fn resolve_seek_target(
+    keyframes: &[f64],
+    current_pos: f64,
+    target_secs: f64,
+    direction_hint: Option<f64>,
+    duration: f64,
+) -> (f64, bool) {
+    if keyframes.is_empty() {
+        return (target_secs, false);
+    }
+    if target_secs <= 0.05 {
+        return (0.0, true);
+    }
+    let max_valid = if duration > 0.0 {
+        (duration - 0.05).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+
+    match direction_hint {
+        Some(delta) if delta > 0.0 => {
+            // Forward relative seek (`→` / `>>`): pick the closest keyframe strictly ahead of `current_pos`.
+            let min_forward = current_pos + 0.20;
+            let best = keyframes
+                .iter()
+                .copied()
+                .filter(|&kf| kf > min_forward && kf <= max_valid)
+                .min_by(|a, b| {
+                    (a - target_secs)
+                        .abs()
+                        .partial_cmp(&(b - target_secs).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let Some(kf) = best {
+                if (kf - target_secs).abs() <= MAX_RELATIVE_KEYFRAME_SNAP_SECS {
+                    return (kf, true);
+                }
+            }
+            (target_secs, false)
+        }
+        Some(delta) if delta < 0.0 => {
+            // Backward relative seek (`←` / `<<`): pick the closest keyframe strictly behind `current_pos`.
+            let max_backward = (current_pos - 0.20).max(0.0);
+            let best = keyframes
+                .iter()
+                .copied()
+                .filter(|&kf| kf <= max_backward)
+                .min_by(|a, b| {
+                    (a - target_secs)
+                        .abs()
+                        .partial_cmp(&(b - target_secs).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let Some(kf) = best {
+                if (kf - target_secs).abs() <= MAX_RELATIVE_KEYFRAME_SNAP_SECS {
+                    return (kf, true);
+                }
+            }
+            (target_secs, false)
+        }
+        _ => {
+            // Timeline click/scrub: snap only when a keyframe is close to the clicked timestamp.
+            let best = keyframes
+                .iter()
+                .copied()
+                .filter(|&kf| kf <= max_valid)
+                .min_by(|a, b| {
+                    (a - target_secs)
+                        .abs()
+                        .partial_cmp(&(b - target_secs).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let Some(kf) = best {
+                if (kf - target_secs).abs() <= MAX_ABSOLUTE_KEYFRAME_SNAP_SECS {
+                    return (kf, true);
+                }
+            }
+            (target_secs, false)
+        }
+    }
+}
+
 fn build_video_filter(width: u32, height: u32, needs_scale: bool, target_fps: f64) -> String {
     // Place `format=yuv420p` before `fps=` so hardware-decoded GPU surfaces (D3D11VA/DXVA2/CUDA/QSV)
     // are immediately downloaded to system RAM and returned to the decoder surface pool instead of
@@ -694,6 +878,7 @@ fn spawn_video_ffmpeg(
     tools: &FfmpegTools,
     path: &std::path::Path,
     start_pos: f64,
+    fast_keyframe: bool,
     width: u32,
     height: u32,
     needs_scale: bool,
@@ -702,15 +887,31 @@ fn spawn_video_ffmpeg(
 ) -> std::io::Result<std::process::Child> {
     let vf = build_video_filter(width, height, needs_scale, target_fps);
     let mut cmd = tools.command_ffmpeg();
-    cmd.args(["-hide_banner", "-loglevel", "warning"]);
+    let pipe_stderr = candidate.is_some();
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        if pipe_stderr { "warning" } else { "error" },
+    ]);
     if let Some(hw) = candidate {
         cmd.args(["-hwaccel", &hw.backend]);
         if let Some(dev) = &hw.device {
             cmd.args(["-hwaccel_device", dev]);
         }
     }
-    cmd.args(["-ss", &format!("{start_pos:.3}")])
-        .arg("-i")
+    if fast_keyframe {
+        // Add +2ms past the keyframe's PTS so FFmpeg's backward index seek lands directly on
+        // this exact I-frame without decoding dozens/hundreds of preceding GOP frames.
+        let seek_arg = if start_pos <= 0.001 {
+            "0".to_string()
+        } else {
+            format!("{:.6}", start_pos + 0.002)
+        };
+        cmd.args(["-noaccurate_seek", "-ss", &seek_arg]);
+    } else {
+        cmd.args(["-ss", &format!("{start_pos:.6}")]);
+    }
+    cmd.arg("-i")
         .arg(path)
         .args([
             "-an",
@@ -726,7 +927,11 @@ fn spawn_video_ffmpeg(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(if pipe_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
 }
 
@@ -793,6 +998,7 @@ fn run_video_decoder(
     tools: FfmpegTools,
     path: std::path::PathBuf,
     start_pos: f64,
+    fast_keyframe: bool,
     width: u32,
     height: u32,
     needs_scale: bool,
@@ -857,6 +1063,7 @@ fn run_video_decoder(
             &tools,
             &path,
             start_pos,
+            fast_keyframe,
             width,
             height,
             needs_scale,
@@ -1139,7 +1346,7 @@ fn run_audio_decoder(
 ) {
     let mut cmd = tools.command_ffmpeg();
     cmd.args(["-hide_banner", "-loglevel", "error"])
-        .args(["-ss", &format!("{start_pos:.3}")])
+        .args(["-ss", &format!("{start_pos:.6}")])
         .arg("-i")
         .arg(&path)
         .args(["-vn", "-sn", "-dn"]);
@@ -1313,5 +1520,36 @@ mod tests {
         let larger_len = yuv420p_frame_len(640, 360);
         let larger = acquire_frame_buffer(&pool, larger_len);
         assert_eq!(larger.len(), larger_len);
+    }
+
+    #[test]
+    fn test_resolve_seek_target_keyframe_alignment() {
+        // 8-second GOP (like x264 default keyint=250 at ~30fps)
+        let kfs = vec![0.0, 7.766_667, 15.533_333, 23.3];
+
+        // Forward +5s from 1.0s (raw target 6.0s): strictly advances to 7.766667s instead of rewinding to 0.0s!
+        let (pos, fast) = resolve_seek_target(&kfs, 1.0, 6.0, Some(5.0), 30.0);
+        assert!(fast);
+        assert!((pos - 7.766_667).abs() < 1e-5);
+
+        // Backward -5s from 7.766667s (raw target 2.766667s): snaps back to 0.0s keyframe.
+        let (pos, fast) = resolve_seek_target(&kfs, 7.766_667, 2.766_667, Some(-5.0), 30.0);
+        assert!(fast);
+        assert!((pos - 0.0).abs() < 1e-5);
+
+        // Ultra-wide 30s GOP: falls back to accurate seek when no keyframe is within 4s.
+        let sparse = vec![0.0, 30.0];
+        let (pos, fast) = resolve_seek_target(&sparse, 1.0, 6.0, Some(5.0), 60.0);
+        assert!(!fast);
+        assert!((pos - 6.0).abs() < 1e-5);
+
+        // Absolute scrubber click snaps only when close (<= 1.5s), otherwise stays exact.
+        let (pos_near, fast_near) = resolve_seek_target(&kfs, 0.0, 8.5, None, 30.0);
+        assert!(fast_near);
+        assert!((pos_near - 7.766_667).abs() < 1e-5);
+
+        let (pos_mid, fast_mid) = resolve_seek_target(&kfs, 0.0, 4.0, None, 30.0);
+        assert!(!fast_mid);
+        assert!((pos_mid - 4.0).abs() < 1e-5);
     }
 }

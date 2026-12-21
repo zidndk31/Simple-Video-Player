@@ -625,6 +625,7 @@ mod tests {
             sample_rate: None,
             channels: None,
             audio_bitrate: None,
+            keyframes: Vec::new(),
         }
     }
 

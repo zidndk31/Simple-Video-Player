@@ -294,7 +294,7 @@ impl VideoPlayerApp {
                     renderer.queue_frame(frame, pool);
                 }
             }
-            engine.is_playing()
+            engine.is_playing() || engine.has_pending_seek()
         };
 
         if let Some(msg) = hw_toast {
