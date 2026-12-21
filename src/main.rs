@@ -5,14 +5,20 @@ mod icons;
 mod player;
 mod single_instance;
 mod theme;
+mod video_gl;
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, Sense, Stroke,
+    Vec2,
+};
 use ffmpeg::{format_bitrate, format_bytes, format_time, probe_media, FfmpegTools};
 use player::PlayerEngine;
 use single_instance::SingleInstanceGuard;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use theme::{apply_dark_mint_theme, Palette};
+use video_gl::YuvGlRenderer;
 
 const SPEED_MIN: f64 = 0.3;
 const SPEED_MAX: f64 = 4.0;
@@ -52,7 +58,11 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             apply_dark_mint_theme(&cc.egui_ctx);
             instance_guard.set_context(cc.egui_ctx.clone());
-            Ok(Box::new(VideoPlayerApp::new(initial_file, instance_guard)))
+            Ok(Box::new(VideoPlayerApp::new(
+                initial_file,
+                instance_guard,
+                cc.gl.as_ref(),
+            )))
         }),
     )
 }
@@ -60,7 +70,7 @@ fn main() -> eframe::Result<()> {
 struct VideoPlayerApp {
     instance_guard: SingleInstanceGuard,
     engine: Option<PlayerEngine>,
-    texture: Option<TextureHandle>,
+    yuv_renderer: Arc<Mutex<YuvGlRenderer>>,
     video_size: Vec2,
 
     show_info: bool,
@@ -72,15 +82,25 @@ struct VideoPlayerApp {
     toast_text: Option<(String, Instant)>,
     center_flash: Option<(bool, Instant)>, // (is_playing, timestamp)
     pending_initial_file: Option<PathBuf>,
+
+    // Cached `MM:SS` / `HH:MM:SS` strings so we only format once per integer-second tick.
+    cached_pos_secs: u64,
+    cached_pos_text: String,
+    cached_dur_secs: u64,
+    cached_dur_text: String,
 }
 
 impl VideoPlayerApp {
-    fn new(initial_file: Option<PathBuf>, instance_guard: SingleInstanceGuard) -> Self {
+    fn new(
+        initial_file: Option<PathBuf>,
+        instance_guard: SingleInstanceGuard,
+        gl: Option<&Arc<eframe::glow::Context>>,
+    ) -> Self {
         let engine = FfmpegTools::discover().map(PlayerEngine::new);
         Self {
             instance_guard,
             engine,
-            texture: None,
+            yuv_renderer: YuvGlRenderer::new(gl),
             video_size: Vec2::ZERO,
             show_info: false,
             is_fullscreen: false,
@@ -90,6 +110,10 @@ impl VideoPlayerApp {
             toast_text: None,
             center_flash: None,
             pending_initial_file: initial_file,
+            cached_pos_secs: 0,
+            cached_pos_text: "00:00".to_string(),
+            cached_dur_secs: 0,
+            cached_dur_text: "00:00".to_string(),
         }
     }
 
@@ -143,7 +167,9 @@ impl VideoPlayerApp {
         match probe_media(engine.tools(), path) {
             Ok(info) => {
                 self.error_message = None;
-                self.texture = None;
+                if let Ok(mut renderer) = self.yuv_renderer.lock() {
+                    renderer.reset_for_media(&info);
+                }
                 self.video_size = Vec2::new(info.width.max(1) as f32, info.height.max(1) as f32);
                 self.dragging_seek = false;
                 let file_name = info.file_name.clone();
@@ -166,15 +192,9 @@ impl VideoPlayerApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if let Some(first) = dropped.first() {
-            self.load_path(first, ctx);
+        let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+        if let Some(first) = dropped {
+            self.load_path(&first, ctx);
         }
     }
 
@@ -268,25 +288,11 @@ impl VideoPlayerApp {
             }
 
             if let Some(frame) = engine.take_frame() {
-                let size = [frame.width as usize, frame.height as usize];
-                let image_data = egui::ImageData::Color(std::sync::Arc::clone(&frame.image));
                 self.video_size = Vec2::new(frame.width as f32, frame.height as f32);
-                match self.texture.as_mut() {
-                    Some(tex) if tex.size() == size => {
-                        tex.set_partial([0, 0], image_data, TextureOptions::LINEAR);
-                    }
-                    Some(tex) => {
-                        tex.set(image_data, TextureOptions::LINEAR);
-                    }
-                    None => {
-                        self.texture = Some(ctx.load_texture(
-                            "video_frame",
-                            image_data,
-                            TextureOptions::LINEAR,
-                        ));
-                    }
+                let pool = engine.frame_pool();
+                if let Ok(mut renderer) = self.yuv_renderer.lock() {
+                    renderer.queue_frame(frame, pool);
                 }
-                engine.recycle_frame(frame.image);
             }
             engine.is_playing()
         };
@@ -295,9 +301,7 @@ impl VideoPlayerApp {
             self.show_toast(msg);
         }
         if is_playing {
-            // New video frames wake the UI immediately via `ctx.request_repaint()`;
-            // this fallback timer keeps the elapsed clock & scrubber moving between frames.
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 
@@ -311,8 +315,6 @@ impl VideoPlayerApp {
         let ffmpeg_ok = self.engine.is_some();
         let is_looping = self.engine.as_ref().is_some_and(|e| e.is_looping());
         let is_hw_accel = self.engine.as_ref().is_some_and(|e| e.is_hw_accel());
-        let hw_backend = self.engine.as_ref().and_then(|e| e.hw_backend());
-        let hw_error = self.engine.as_ref().and_then(|e| e.hw_error());
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
         let mut action_toggle_loop = false;
@@ -409,8 +411,10 @@ impl VideoPlayerApp {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
                         // Mint play emblem (dark translucent mint fill + crisp mint play triangle)
-                        let (logo_rect, _) =
-                            ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                        let (logo_rect, _) = ui.allocate_exact_size(
+                            vec2(TOP_BADGE_HEIGHT, TOP_BADGE_HEIGHT),
+                            Sense::hover(),
+                        );
                         ui.painter()
                             .rect_filled(logo_rect, CornerRadius::same(6), Palette::MINT_SUBTLE);
                         ui.painter().rect_stroke(
@@ -470,19 +474,28 @@ impl VideoPlayerApp {
                                 action_toggle_info = true;
                             }
 
-                            let hw_tip = if is_hw_accel {
-                                if let Some(backend) = &hw_backend {
-                                    format!("Hardware Acceleration: On ({backend})")
-                                } else if hw_error.is_some() {
-                                    "Hardware Acceleration: Unavailable (using CPU)".to_string()
-                                } else {
-                                    "Hardware Acceleration: On (probing on play)".to_string()
-                                }
-                            } else {
-                                "Hardware Acceleration: Off (CPU)".to_string()
-                            };
                             let hw_resp = draw_toggle_pill(ui, "HW", is_hw_accel, ffmpeg_ok);
-                            if hw_resp.on_hover_text(hw_tip).clicked() {
+                            let hw_resp = hw_resp.on_hover_ui(|ui| {
+                                if is_hw_accel {
+                                    let backend =
+                                        self.engine.as_ref().and_then(|e| e.hw_backend());
+                                    if let Some(b) = backend {
+                                        ui.label(format!("Hardware Acceleration: On ({b})"));
+                                    } else if self
+                                        .engine
+                                        .as_ref()
+                                        .and_then(|e| e.hw_error())
+                                        .is_some()
+                                    {
+                                        ui.label("Hardware Acceleration: Unavailable (using CPU)");
+                                    } else {
+                                        ui.label("Hardware Acceleration: On (probing on play)");
+                                    }
+                                } else {
+                                    ui.label("Hardware Acceleration: Off (CPU)");
+                                }
+                            });
+                            if hw_resp.clicked() {
                                 action_toggle_hw = true;
                             }
 
@@ -720,6 +733,17 @@ impl VideoPlayerApp {
         let mut action_set_speed: Option<f64> = None;
         let mut action_toggle_fullscreen = false;
 
+        let pos_sec = current_pos.max(0.0) as u64;
+        if pos_sec != self.cached_pos_secs {
+            self.cached_pos_secs = pos_sec;
+            self.cached_pos_text = format_time(current_pos);
+        }
+        let dur_sec = duration.max(0.0) as u64;
+        if dur_sec != self.cached_dur_secs {
+            self.cached_dur_secs = dur_sec;
+            self.cached_dur_text = format_time(duration);
+        }
+
         egui::TopBottomPanel::bottom("control_bar")
             .exact_height(92.0)
             .frame(
@@ -732,7 +756,7 @@ impl VideoPlayerApp {
                 // Timeline scrubber row
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format_time(current_pos))
+                        egui::RichText::new(self.cached_pos_text.as_str())
                             .font(FontId::monospace(12.0))
                             .color(if has_media {
                                 Palette::MINT
@@ -806,7 +830,7 @@ impl VideoPlayerApp {
                     }
 
                     ui.label(
-                        egui::RichText::new(format_time(duration))
+                        egui::RichText::new(self.cached_dur_text.as_str())
                             .font(FontId::monospace(12.0))
                             .color(Palette::TEXT_MUTED),
                     );
@@ -1030,14 +1054,15 @@ impl VideoPlayerApp {
                 } else if !has_media {
                     self.draw_empty_state(ui, avail_rect, ctx);
                 } else {
-                    if let Some(tex) = &self.texture {
+                    let has_frame = self.yuv_renderer.lock().is_ok_and(|r| r.has_frame());
+                    if has_frame {
                         let target = fit_aspect_rect(avail_rect.shrink(6.0), self.video_size);
-                        ui.painter().image(
-                            tex.id(),
-                            target,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                        if target.width() > 1.0 && target.height() > 1.0 {
+                            ui.painter().add(video_gl::build_paint_callback(
+                                target,
+                                &self.yuv_renderer,
+                            ));
+                        }
                     } else {
                         ui.painter().text(
                             avail_rect.center(),
@@ -1110,7 +1135,8 @@ impl VideoPlayerApp {
                 }
 
                 // Subtle mint toast badge
-                if let Some((text, when)) = self.toast_text.clone() {
+                let mut clear_toast = false;
+                if let Some((text, when)) = &self.toast_text {
                     let elapsed = when.elapsed().as_secs_f32();
                     if elapsed < 1.35 {
                         let fade = if elapsed > 0.95 {
@@ -1120,7 +1146,7 @@ impl VideoPlayerApp {
                         };
                         let alpha = (fade * 235.0) as u8;
                         let galley = ui.painter().layout_no_wrap(
-                            text,
+                            text.clone(),
                             FontId::proportional(12.5),
                             Color32::from_rgba_unmultiplied(235, 244, 242, alpha),
                         );
@@ -1150,8 +1176,11 @@ impl VideoPlayerApp {
                         );
                         ctx.request_repaint();
                     } else {
-                        self.toast_text = None;
+                        clear_toast = true;
                     }
+                }
+                if clear_toast {
+                    self.toast_text = None;
                 }
 
                 // Drag-and-drop mint overlay
@@ -1336,6 +1365,14 @@ impl eframe::App for VideoPlayerApp {
                 Stroke::new(1.0_f32, Palette::BORDER),
                 egui::StrokeKind::Inside,
             );
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            if let Ok(mut renderer) = self.yuv_renderer.lock() {
+                renderer.destroy(gl);
+            }
         }
     }
 }
@@ -1707,10 +1744,7 @@ fn draw_speed_stepper(ui: &mut egui::Ui, speed: f64) -> (bool, bool, bool) {
         Palette::TEXT_MUTED
     };
     icons::draw_chevron_left(ui.painter(), left_rect, left_color);
-    let dec = left_resp
-        .on_hover_text(format!("Slower (-{SPEED_STEP:.1}x)"))
-        .clicked()
-        && can_dec;
+    let dec = left_resp.on_hover_text("Slower (-0.1x)").clicked() && can_dec;
 
     // Right increment button (>)
     let right_resp = ui.interact(right_rect, ui.id().with("speed_inc"), Sense::click());
@@ -1734,10 +1768,7 @@ fn draw_speed_stepper(ui: &mut egui::Ui, speed: f64) -> (bool, bool, bool) {
         Palette::TEXT_MUTED
     };
     icons::draw_chevron_right(ui.painter(), right_rect, right_color);
-    let inc = right_resp
-        .on_hover_text(format!("Faster (+{SPEED_STEP:.1}x)"))
-        .clicked()
-        && can_inc;
+    let inc = right_resp.on_hover_text("Faster (+0.1x)").clicked() && can_inc;
 
     // Center current speed readout (click to reset to 1.0x)
     let center_resp = ui.interact(center_rect, ui.id().with("speed_val"), Sense::click());
@@ -1768,28 +1799,32 @@ fn draw_speed_stepper(ui: &mut egui::Ui, speed: f64) -> (bool, bool, bool) {
     (dec, reset, inc)
 }
 
+/// Height shared by the top-bar logo emblem and the media info pills.
+const TOP_BADGE_HEIGHT: f32 = 24.0;
+
 fn draw_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     let is_mint = color == Palette::MINT;
-    let bg = if is_mint {
-        Palette::MINT_SUBTLE
+    let (bg, border) = if is_mint {
+        (Palette::MINT_SUBTLE, Palette::MINT)
     } else {
-        Palette::SURFACE_ALT
+        (Palette::SURFACE_ALT, Palette::BORDER)
     };
-    egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(7, 2))
-        .stroke(Stroke::new(
-            1.0_f32,
-            if is_mint {
-                Palette::MINT
-            } else {
-                Palette::BORDER
-            },
-        ))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(10.5).strong().color(color));
-        });
+
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(10.5), color);
+    let size = vec2(galley.size().x + 14.0, TOP_BADGE_HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(6), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
 }
 
 fn info_section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {

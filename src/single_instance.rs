@@ -39,6 +39,7 @@ pub struct SingleInstanceGuard {
     port: u16,
     port_file: PathBuf,
     stop: Arc<AtomicBool>,
+    has_pending: Arc<AtomicBool>,
     queue: Arc<Mutex<VecDeque<IpcMessage>>>,
     ui_ctx: Arc<Mutex<Option<egui::Context>>>,
     handle: Option<JoinHandle<()>>,
@@ -53,10 +54,15 @@ impl SingleInstanceGuard {
     }
 
     /// Pop all pending focus / open-file messages received since the last frame.
+    /// Uses a relaxed atomic check so idle frames never touch the mutex.
     pub fn drain_messages(&self) -> Vec<IpcMessage> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         let Ok(mut q) = self.queue.lock() else {
             return Vec::new();
         };
+        self.has_pending.store(false, Ordering::Release);
         q.drain(..).collect()
     }
 }
@@ -140,6 +146,7 @@ fn acquire_with_port_file(port_file: &Path, initial_file: Option<&Path>) -> Acqu
                 port: 0,
                 port_file: port_file.to_path_buf(),
                 stop: Arc::new(AtomicBool::new(true)),
+                has_pending: Arc::new(AtomicBool::new(false)),
                 queue: Arc::new(Mutex::new(VecDeque::new())),
                 ui_ctx: Arc::new(Mutex::new(None)),
                 handle: None,
@@ -160,15 +167,17 @@ fn acquire_with_port_file(port_file: &Path, initial_file: Option<&Path>) -> Acqu
     }
 
     let stop = Arc::new(AtomicBool::new(false));
+    let has_pending = Arc::new(AtomicBool::new(false));
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let ui_ctx = Arc::new(Mutex::new(None));
 
     let handle = {
         let stop = Arc::clone(&stop);
+        let has_pending = Arc::clone(&has_pending);
         let queue = Arc::clone(&queue);
         let ui_ctx = Arc::clone(&ui_ctx);
         thread::spawn(move || {
-            run_ipc_server(listener, stop, queue, ui_ctx);
+            run_ipc_server(listener, stop, has_pending, queue, ui_ctx);
         })
     };
 
@@ -176,6 +185,7 @@ fn acquire_with_port_file(port_file: &Path, initial_file: Option<&Path>) -> Acqu
         port,
         port_file: port_file.to_path_buf(),
         stop,
+        has_pending,
         queue,
         ui_ctx,
         handle: Some(handle),
@@ -248,6 +258,7 @@ fn try_forward(port: u16, initial_file: Option<&Path>) -> bool {
 fn run_ipc_server(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
+    has_pending: Arc<AtomicBool>,
     queue: Arc<Mutex<VecDeque<IpcMessage>>>,
     ui_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
@@ -289,6 +300,7 @@ fn run_ipc_server(
         };
         if let Ok(mut q) = queue.lock() {
             q.push_back(msg);
+            has_pending.store(true, Ordering::Release);
         }
         if let Ok(ctx_guard) = ui_ctx.lock() {
             if let Some(ctx) = ctx_guard.as_ref() {

@@ -16,6 +16,9 @@ const MAX_POOLED_FRAMES: usize = 4;
 
 type ChildSlot = Arc<Mutex<Option<std::process::Child>>>;
 
+/// Recycled planar frame allocations shared between the decoder thread and the GPU renderer.
+pub type FramePool = Arc<Mutex<Vec<Vec<u8>>>>;
+
 /// Cached hardware-acceleration probe result for the currently loaded media stream.
 #[derive(Clone, Debug)]
 enum HwProbeCache {
@@ -23,32 +26,32 @@ enum HwProbeCache {
     Resolved(Option<crate::ffmpeg::HwCandidate>),
 }
 
-/// Latest decoded RGBA frame ready for zero-copy upload to an egui texture.
+/// Latest decoded frame in planar YUV 4:2:0 (`yuv420p`) layout: Y plane, then U, then V.
+/// Color conversion to RGB happens on the GPU, which keeps 4K pipes ~2.7x smaller than RGBA.
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub image: Arc<egui::ColorImage>,
+    pub data: Vec<u8>,
 }
 
-fn acquire_frame_buffer(
-    pool: &Mutex<Vec<Arc<egui::ColorImage>>>,
-    width: u32,
-    height: u32,
-) -> Arc<egui::ColorImage> {
-    let target_size = [width as usize, height as usize];
+/// Byte length of one tightly packed `yuv420p` frame (chroma planes round odd sizes up).
+pub fn yuv420p_frame_len(width: u32, height: u32) -> usize {
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    w * h + 2 * cw * ch
+}
+
+fn acquire_frame_buffer(pool: &Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
     if let Ok(mut list) = pool.lock() {
-        list.retain(|buf| buf.size == target_size);
-        if let Some(idx) = list.iter().position(|buf| Arc::strong_count(buf) == 1) {
-            return list.swap_remove(idx);
+        list.retain(|buf| buf.len() == len);
+        if let Some(buf) = list.pop() {
+            return buf;
         }
     }
-    Arc::new(egui::ColorImage::new(target_size, egui::Color32::BLACK))
+    vec![0u8; len]
 }
 
-fn release_frame_buffer(
-    pool: &Mutex<Vec<Arc<egui::ColorImage>>>,
-    buf: Arc<egui::ColorImage>,
-) {
+pub(crate) fn release_frame_buffer(pool: &Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
     if let Ok(mut list) = pool.lock() {
         if list.len() < MAX_POOLED_FRAMES {
             list.push(buf);
@@ -215,7 +218,7 @@ pub struct PlayerEngine {
     media: Option<Arc<MediaInfo>>,
     clock: Arc<Mutex<SharedClock>>,
     latest_frame: Arc<Mutex<Option<VideoFrame>>>,
-    frame_pool: Arc<Mutex<Vec<Arc<egui::ColorImage>>>>,
+    frame_pool: FramePool,
     session: Option<DecodeSession>,
 
     // Persistent audio output stream (kept alive for the app lifetime).
@@ -324,9 +327,9 @@ impl PlayerEngine {
         self.latest_frame.lock().ok()?.take()
     }
 
-    /// Return a frame buffer to the pool so the decoder can reuse its allocation once the GPU upload completes.
-    pub fn recycle_frame(&self, image: Arc<egui::ColorImage>) {
-        release_frame_buffer(&self.frame_pool, image);
+    /// Shared handle to the recycled frame buffer pool (used by the GPU uploader after texture upload).
+    pub fn frame_pool(&self) -> FramePool {
+        Arc::clone(&self.frame_pool)
     }
 
     /// Load a probed media file and immediately begin playback.
@@ -571,6 +574,50 @@ impl PlayerEngine {
             }
         }
 
+        // Spawn audio decoding thread first (if media has audio and host has audio output)
+        // so we know whether the first audio chunk or the first video frame anchors the clock.
+        let (audio_handle, sink) = if media.has_audio {
+            if let Some(handle) = &self.audio_handle {
+                if let Ok(new_sink) = Sink::try_new(handle) {
+                    let gain = if self.muted { 0.0 } else { self.volume };
+                    new_sink.set_volume(gain);
+                    if !should_play {
+                        new_sink.pause();
+                    }
+                    let sink_arc = Arc::new(new_sink);
+                    let sink_for_thread = Arc::clone(&sink_arc);
+                    let tools = self.tools.clone();
+                    let path = media.path.clone();
+                    let cancel = Arc::clone(&cancel);
+                    let audio_child = Arc::clone(&audio_child);
+                    let clock = Arc::clone(&self.clock);
+
+                    let join = thread::spawn(move || {
+                        run_audio_decoder(
+                            tools,
+                            path,
+                            start_pos,
+                            speed,
+                            cancel,
+                            audio_child,
+                            clock,
+                            sink_for_thread,
+                        );
+                    });
+
+                    (Some(join), Some(sink_arc))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let audio_drives_clock = sink.is_some();
+
         // Spawn video decoding thread
         let video_handle = {
             let tools = self.tools.clone();
@@ -597,6 +644,7 @@ impl PlayerEngine {
                     needs_scale,
                     target_fps,
                     hw_accel,
+                    audio_drives_clock,
                     hw_cache,
                     hw_backend,
                     hw_error,
@@ -610,45 +658,6 @@ impl PlayerEngine {
                     ctx,
                 );
             })
-        };
-
-        // Spawn audio decoding thread (if media has audio and host has audio output)
-        let (audio_handle, sink) = if media.has_audio {
-            if let Some(handle) = &self.audio_handle {
-                if let Ok(new_sink) = Sink::try_new(handle) {
-                    let gain = if self.muted { 0.0 } else { self.volume };
-                    new_sink.set_volume(gain);
-                    if !should_play {
-                        new_sink.pause();
-                    }
-                    let sink_arc = Arc::new(new_sink);
-                    let sink_for_thread = Arc::clone(&sink_arc);
-                    let tools = self.tools.clone();
-                    let path = media.path.clone();
-                    let cancel = Arc::clone(&cancel);
-                    let audio_child = Arc::clone(&audio_child);
-
-                    let join = thread::spawn(move || {
-                        run_audio_decoder(
-                            tools,
-                            path,
-                            start_pos,
-                            speed,
-                            cancel,
-                            audio_child,
-                            sink_for_thread,
-                        );
-                    });
-
-                    (Some(join), Some(sink_arc))
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
         };
 
         self.session = Some(DecodeSession {
@@ -670,25 +679,14 @@ impl Drop for PlayerEngine {
 }
 
 fn build_video_filter(width: u32, height: u32, needs_scale: bool, target_fps: f64) -> String {
+    // Place `format=yuv420p` before `fps=` so hardware-decoded GPU surfaces (D3D11VA/DXVA2/CUDA/QSV)
+    // are immediately downloaded to system RAM and returned to the decoder surface pool instead of
+    // being retained in `vf_fps`'s sliding frame buffer (which otherwise stalls after frame 1).
     if needs_scale {
-        format!("scale={width}:{height}:flags=bilinear,fps={target_fps:.6}")
+        format!("scale={width}:{height}:flags=bilinear,format=yuv420p,fps={target_fps:.6}")
     } else {
-        format!("fps={target_fps:.6}")
+        format!("format=yuv420p,fps={target_fps:.6}")
     }
-}
-
-fn ensure_unique_image<'a>(
-    arc: &'a mut Arc<egui::ColorImage>,
-    width: u32,
-    height: u32,
-) -> &'a mut [u8] {
-    let target_size = [width as usize, height as usize];
-    if arc.size != target_size || Arc::get_mut(arc).is_none() {
-        *arc = Arc::new(egui::ColorImage::new(target_size, egui::Color32::BLACK));
-    }
-    Arc::get_mut(arc)
-        .expect("unique Arc<ColorImage>")
-        .as_raw_mut()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,7 +719,7 @@ fn spawn_video_ffmpeg(
             "-vf",
             &vf,
             "-pix_fmt",
-            "rgba",
+            "yuv420p",
             "-f",
             "rawvideo",
             "-",
@@ -800,6 +798,7 @@ fn run_video_decoder(
     needs_scale: bool,
     target_fps: f64,
     hw_accel: bool,
+    audio_drives_clock: bool,
     hw_cache: Arc<Mutex<HwProbeCache>>,
     hw_backend: Arc<Mutex<Option<String>>>,
     hw_error: Arc<Mutex<Option<String>>>,
@@ -809,7 +808,7 @@ fn run_video_decoder(
     video_child: ChildSlot,
     clock: Arc<Mutex<SharedClock>>,
     latest_frame: Arc<Mutex<Option<VideoFrame>>>,
-    frame_pool: Arc<Mutex<Vec<Arc<egui::ColorImage>>>>,
+    frame_pool: FramePool,
     ctx: egui::Context,
 ) {
     let cached_probe = hw_cache
@@ -839,12 +838,13 @@ fn run_video_decoder(
 
     let frame_interval = 1.0 / target_fps;
     let mut failures: Vec<String> = Vec::new();
-    let mut probe_buf = acquire_frame_buffer(&frame_pool, width, height);
+    let frame_len = yuv420p_frame_len(width, height);
+    let mut probe_buf = acquire_frame_buffer(&frame_pool, frame_len);
 
     let mut active: Option<(
-        BufReader<std::process::ChildStdout>,
+        std::process::ChildStdout,
         Option<JoinHandle<()>>,
-        Arc<egui::ColorImage>,
+        Vec<u8>,
         Option<crate::ffmpeg::HwCandidate>,
     )> = None;
 
@@ -872,7 +872,7 @@ fn run_video_decoder(
             }
         };
 
-        let Some(raw_stdout) = child.stdout.take() else {
+        let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
             if let Some(hw) = cand_ref {
@@ -900,13 +900,7 @@ fn run_video_decoder(
             return;
         }
 
-        let mut stdout = BufReader::with_capacity(256 * 1024, raw_stdout);
-        let read_ok = read_exact_cancelable(
-            &mut stdout,
-            ensure_unique_image(&mut probe_buf, width, height),
-            &cancel,
-        )
-        .is_ok();
+        let read_ok = read_exact_cancelable(&mut stdout, &mut probe_buf, &cancel).is_ok();
 
         if !read_ok || (cand_ref.is_some() && stderr_failed.load(Ordering::Relaxed)) {
             reap_child_slot(&video_child);
@@ -1021,21 +1015,30 @@ fn run_video_decoder(
 
     // Show the very first decoded frame immediately (even when paused/stopped).
     let mut frame_index: u64 = 1;
-    let mut spare_buf: Option<Arc<egui::ColorImage>> = None;
+    let mut spare_buf: Option<Vec<u8>> = None;
     if let Ok(mut slot) = latest_frame.lock() {
         if !cancel.load(Ordering::Acquire) {
             if let Some(prev) = slot.replace(VideoFrame {
                 width,
                 height,
-                image: first_buf,
+                data: first_buf,
             }) {
-                if prev.width == width && prev.height == height {
-                    spare_buf = Some(prev.image);
+                if prev.data.len() == frame_len {
+                    spare_buf = Some(prev.data);
                 }
             }
         }
     }
+    if !audio_drives_clock && !cancel.load(Ordering::Acquire) {
+        if let Ok(mut c) = clock.lock() {
+            if c.playing {
+                c.base_pos = start_pos;
+                c.anchor = Instant::now();
+            }
+        }
+    }
     ctx.request_repaint();
+    let mut last_presented = Instant::now();
 
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -1044,14 +1047,8 @@ fn run_video_decoder(
 
         let mut buf = spare_buf
             .take()
-            .unwrap_or_else(|| acquire_frame_buffer(&frame_pool, width, height));
-        if read_exact_cancelable(
-            &mut stdout,
-            ensure_unique_image(&mut buf, width, height),
-            &cancel,
-        )
-        .is_err()
-        {
+            .unwrap_or_else(|| acquire_frame_buffer(&frame_pool, frame_len));
+        if read_exact_cancelable(&mut stdout, &mut buf, &cancel).is_err() {
             break;
         }
 
@@ -1083,8 +1080,11 @@ fn run_video_decoder(
                 let sleep_secs = (diff / speed.max(0.25)).min(0.025);
                 thread::sleep(Duration::from_secs_f64(sleep_secs));
             } else {
-                // Drop frame if we are significantly behind to catch up with audio.
-                if diff < -(frame_interval * 2.5) {
+                // Skip late frames to catch up with audio, but never starve the screen:
+                // if the decoder can't keep up, still present at least one frame every 100 ms.
+                if diff < -(frame_interval * 2.5)
+                    && last_presented.elapsed() < Duration::from_millis(100)
+                {
                     drop_frame = true;
                 }
                 break;
@@ -1101,15 +1101,16 @@ fn run_video_decoder(
                     if let Some(prev) = slot.replace(VideoFrame {
                         width,
                         height,
-                        image: buf,
+                        data: buf,
                     }) {
-                        if prev.width == width && prev.height == height {
-                            spare_buf = Some(prev.image);
+                        if prev.data.len() == frame_len {
+                            spare_buf = Some(prev.data);
                         }
                     }
                 }
             }
             if notify {
+                last_presented = Instant::now();
                 ctx.request_repaint();
             }
         }
@@ -1125,6 +1126,7 @@ fn run_video_decoder(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_audio_decoder(
     tools: FfmpegTools,
     path: std::path::PathBuf,
@@ -1132,6 +1134,7 @@ fn run_audio_decoder(
     speed: f64,
     cancel: Arc<AtomicBool>,
     audio_child: ChildSlot,
+    clock: Arc<Mutex<SharedClock>>,
     sink: Arc<Sink>,
 ) {
     let mut cmd = tools.command_ffmpeg();
@@ -1163,7 +1166,7 @@ fn run_audio_decoder(
         Err(_) => return,
     };
 
-    let Some(raw_stdout) = child.stdout.take() else {
+    let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return;
@@ -1173,9 +1176,9 @@ fn run_audio_decoder(
         return;
     }
 
-    let mut stdout = BufReader::with_capacity(32 * 1024, raw_stdout);
     let byte_chunk_len = AUDIO_CHUNK_FRAMES * (AUDIO_CHANNELS as usize) * 2;
     let mut byte_buf = vec![0u8; byte_chunk_len];
+    let mut anchored_clock = false;
 
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -1217,6 +1220,18 @@ fn run_audio_decoder(
             .chunks_exact(2)
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect();
+
+        if !anchored_clock {
+            anchored_clock = true;
+            if !cancel.load(Ordering::Acquire) {
+                if let Ok(mut c) = clock.lock() {
+                    if c.playing {
+                        c.base_pos = start_pos;
+                        c.anchor = Instant::now();
+                    }
+                }
+            }
+        }
 
         let source = SamplesBuffer::new(AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, samples);
         sink.append(source);
@@ -1270,28 +1285,33 @@ mod tests {
 
     #[test]
     fn test_build_video_filter_skips_scale_at_native_resolution() {
-        assert_eq!(build_video_filter(3840, 2160, false, 60.0), "fps=60.000000");
+        assert_eq!(
+            build_video_filter(3840, 2160, false, 60.0),
+            "format=yuv420p,fps=60.000000"
+        );
         assert_eq!(
             build_video_filter(8192, 4608, true, 29.97),
-            "scale=8192:4608:flags=bilinear,fps=29.970000"
+            "scale=8192:4608:flags=bilinear,format=yuv420p,fps=29.970000"
         );
     }
 
     #[test]
-    fn test_frame_buffer_pool_reuses_unique_buffers() {
-        let pool: Mutex<Vec<Arc<egui::ColorImage>>> = Mutex::new(Vec::new());
-        let first = acquire_frame_buffer(&pool, 320, 180);
-        let first_ptr = Arc::as_ptr(&first);
+    fn test_frame_buffer_pool_reuses_matching_allocations() {
+        let pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+        let len = yuv420p_frame_len(320, 180);
+        assert_eq!(len, 320 * 180 + 2 * 160 * 90);
 
-        // Simulate GPU still holding a clone while returned to pool: cannot reuse yet.
-        let gpu_ref = Arc::clone(&first);
+        let first = acquire_frame_buffer(&pool, len);
+        let first_ptr = first.as_ptr();
         release_frame_buffer(&pool, first);
-        let second = acquire_frame_buffer(&pool, 320, 180);
-        assert_ne!(Arc::as_ptr(&second), first_ptr);
 
-        // Once GPU drops its clone, the first buffer becomes uniquely owned and is reused in-place.
-        drop(gpu_ref);
-        let reused = acquire_frame_buffer(&pool, 320, 180);
-        assert_eq!(Arc::as_ptr(&reused), first_ptr);
+        let reused = acquire_frame_buffer(&pool, len);
+        assert_eq!(reused.as_ptr(), first_ptr);
+
+        // Changing resolution discards stale buffer sizes cleanly.
+        release_frame_buffer(&pool, reused);
+        let larger_len = yuv420p_frame_len(640, 360);
+        let larger = acquire_frame_buffer(&pool, larger_len);
+        assert_eq!(larger.len(), larger_len);
     }
 }

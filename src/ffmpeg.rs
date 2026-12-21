@@ -45,8 +45,8 @@ impl FfmpegTools {
         let (ffmpeg_cand, _) = candidate_binary("ffmpeg");
         let (ffprobe_cand, ffprobe_is_local) = candidate_binary("ffprobe");
 
-        let (ffmpeg_ver, ffprobe_ok, hwaccels, gpu_adapters) = std::thread::scope(|s| {
-            let ver_job = s.spawn(|| probe_ffmpeg_binary_and_version(&ffmpeg_cand));
+        let (ffmpeg_info, ffprobe_ok, gpu_adapters) = std::thread::scope(|s| {
+            let ff_job = s.spawn(|| probe_ffmpeg_info(&ffmpeg_cand));
             let probe_job = s.spawn(|| {
                 if ffprobe_is_local {
                     true
@@ -54,18 +54,16 @@ impl FfmpegTools {
                     verify_binary(&ffprobe_cand)
                 }
             });
-            let hw_job = s.spawn(|| probe_hwaccels(&ffmpeg_cand));
             let adapters = probe_gpu_adapters();
 
             (
-                ver_job.join().ok().flatten(),
+                ff_job.join().ok().flatten(),
                 probe_job.join().unwrap_or(false),
-                hw_job.join().unwrap_or_default(),
                 adapters,
             )
         });
 
-        let version = ffmpeg_ver?;
+        let (version, hwaccels) = ffmpeg_info?;
         if !ffprobe_ok {
             return None;
         }
@@ -352,9 +350,24 @@ fn verify_binary(binary: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Verify that `ffmpeg` runs and parse its short version string in a single process invocation.
-/// Returns `None` if `ffmpeg` cannot be executed, or `Some(version)` if it succeeded.
-fn probe_ffmpeg_binary_and_version(ffmpeg: &Path) -> Option<Option<String>> {
+/// Verify `ffmpeg`, extract its short version string from the startup banner, and list `-hwaccels`
+/// in a single subprocess invocation (with `-version` fallback for stripped builds).
+fn probe_ffmpeg_info(ffmpeg: &Path) -> Option<(Option<String>, Vec<String>)> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.arg("-hwaccels");
+    configure_hidden(&mut cmd);
+    if let Ok(output) = cmd.output() {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let version = parse_ffmpeg_short_version(&stderr)
+                .or_else(|| parse_ffmpeg_short_version(&stdout));
+            let hwaccels = parse_hwaccels(&stdout);
+            return Some((version, hwaccels));
+        }
+    }
+
+    // Fallback for custom FFmpeg builds without `-hwaccels`.
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-version");
     configure_hidden(&mut cmd);
@@ -362,31 +375,21 @@ fn probe_ffmpeg_binary_and_version(ffmpeg: &Path) -> Option<Option<String>> {
     if !output.status.success() {
         return None;
     }
-    let short = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .map(|first_line| {
-            first_line
-                .split_whitespace()
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .filter(|s| !s.is_empty());
-    Some(short)
+    let version = parse_ffmpeg_short_version(&String::from_utf8_lossy(&output.stdout));
+    Some((version, Vec::new()))
 }
 
-fn probe_hwaccels(ffmpeg: &Path) -> Vec<String> {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-hwaccels"]);
-    configure_hidden(&mut cmd);
-    let Ok(output) = cmd.output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    parse_hwaccels(&String::from_utf8_lossy(&output.stdout))
+fn parse_ffmpeg_short_version(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("ffmpeg version "))?;
+    let short = line
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!short.is_empty()).then_some(short)
 }
 
 fn configure_hidden(cmd: &mut Command) {
@@ -416,6 +419,8 @@ pub struct MediaInfo {
     pub video_codec: String,
     pub video_profile: Option<String>,
     pub pix_fmt: Option<String>,
+    pub color_space: Option<String>,
+    pub color_range: Option<String>,
     pub video_bitrate: Option<u64>,
 
     pub has_audio: bool,
@@ -485,6 +490,8 @@ struct FfprobeStream {
     codec_name: Option<String>,
     profile: Option<String>,
     pix_fmt: Option<String>,
+    color_space: Option<String>,
+    color_range: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     r_frame_rate: Option<String>,
@@ -585,6 +592,8 @@ pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaInfo, String
             .to_uppercase(),
         video_profile: video.profile.clone(),
         pix_fmt: video.pix_fmt.clone(),
+        color_space: video.color_space.clone(),
+        color_range: video.color_range.clone(),
         video_bitrate: video
             .bit_rate
             .as_deref()
@@ -719,6 +728,8 @@ mod tests {
             video_codec: "H264".into(),
             video_profile: None,
             pix_fmt: None,
+            color_space: None,
+            color_range: None,
             video_bitrate: None,
             has_audio: true,
             audio_codec: Some("AAC".into()),

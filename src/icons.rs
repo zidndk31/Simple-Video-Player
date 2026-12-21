@@ -223,11 +223,15 @@ fn draw_arc(
     stroke: Stroke,
 ) {
     let steps = 12;
-    let mut pts = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
+    let mut prev = pos2(
+        center.x + radius * start_angle.cos(),
+        center.y + radius * start_angle.sin(),
+    );
+    for i in 1..=steps {
         let t = i as f32 / steps as f32;
         let a = start_angle + (end_angle - start_angle) * t;
-        pts.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
+        let next = pos2(center.x + radius * a.cos(), center.y + radius * a.sin());
+        painter.line_segment([prev, next], stroke);
+        prev = next;
     }
-    painter.add(Shape::line(pts, stroke));
 }
