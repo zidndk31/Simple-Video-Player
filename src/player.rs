@@ -665,11 +665,21 @@ impl PlayerEngine {
         let video_child: ChildSlot = Arc::new(Mutex::new(None));
         let audio_child: ChildSlot = Arc::new(Mutex::new(None));
 
-        // Decode at the video's native resolution, clamped only to the GPU's maximum texture dimension.
+        // Decode at the video's native coded resolution, clamped only to the GPU's maximum texture dimension.
         let gpu_max_side = ctx.input(|i| i.max_texture_side) as u32;
         let max_tex_side = if gpu_max_side > 0 { gpu_max_side } else { 8192 };
         let (decode_w, decode_h) = media.decode_dimensions(max_tex_side, max_tex_side);
-        let needs_scale = decode_w != media.width || decode_h != media.height;
+        let src_w = if media.coded_width > 0 {
+            media.coded_width
+        } else {
+            media.width
+        };
+        let src_h = if media.coded_height > 0 {
+            media.coded_height
+        } else {
+            media.height
+        };
+        let needs_scale = decode_w != src_w || decode_h != src_h;
         let target_fps = media.fps.clamp(1.0, 60.0);
         let speed = self.speed;
         let hw_accel = self.hw_accel;
@@ -928,7 +938,7 @@ fn spawn_video_ffmpeg(
     } else {
         cmd.args(["-ss", &format!("{start_pos:.6}")]);
     }
-    cmd.arg("-i")
+    cmd.args(["-noautorotate", "-i"])
         .arg(path)
         .args([
             "-an",

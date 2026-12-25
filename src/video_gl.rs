@@ -52,7 +52,9 @@ impl YuvColorParams {
             Some("bt709") => (0.2126, 0.0722),
             _ => {
                 // Default to BT.709 for HD/FHD/4K/8K, BT.601 for SD.
-                if info.width >= 1280 || info.height >= 720 {
+                let long_side = info.width.max(info.height);
+                let short_side = info.width.min(info.height);
+                if long_side >= 1280 || short_side >= 720 {
                     (0.2126, 0.0722)
                 } else {
                     (0.2990, 0.1140)
@@ -98,12 +100,32 @@ impl YuvColorParams {
     }
 }
 
+/// Convert clockwise 90-degree rotation quarters (`0..=3`) into `(cos, sin)` for UV rotation.
+pub fn rotation_quarters_cos_sin(quarters: u8) -> [f32; 2] {
+    match quarters % 4 {
+        0 => [1.0, 0.0],
+        1 => [0.0, 1.0],
+        2 => [-1.0, 0.0],
+        _ => [0.0, -1.0],
+    }
+}
+
+/// Rotate screen UV `(u, v)` around `(0.5, 0.5)` to sample a raw coded frame rotated clockwise by `quarters * 90°`.
+#[cfg(test)]
+fn rotate_uv_clockwise(uv: [f32; 2], quarters: u8) -> [f32; 2] {
+    let [c, s] = rotation_quarters_cos_sin(quarters);
+    let dx = uv[0] - 0.5;
+    let dy = uv[1] - 0.5;
+    [0.5 + c * dx + s * dy, 0.5 - s * dx + c * dy]
+}
+
 struct GlResources {
     program: glow::Program,
     vao: Option<glow::VertexArray>,
     vbo: glow::Buffer,
     a_pos: u32,
     a_uv: u32,
+    u_rot_cs: Option<glow::UniformLocation>,
     u_yuv_scale: Option<glow::UniformLocation>,
     u_chroma_coeffs: Option<glow::UniformLocation>,
     tex_y: glow::Texture,
@@ -112,6 +134,7 @@ struct GlResources {
     use_r8: bool,
     allocated_size: [u32; 2],
     uploaded_color: Option<YuvColorParams>,
+    uploaded_rot_quarters: Option<u8>,
 }
 
 /// GPU-accelerated planar `yuv420p` video renderer backed by three single-channel OpenGL textures.
@@ -122,6 +145,7 @@ pub struct YuvGlRenderer {
     has_uploaded_frame: bool,
     frame_size: [u32; 2],
     color_params: YuvColorParams,
+    rotation_quarters: u8,
 }
 
 impl YuvGlRenderer {
@@ -133,6 +157,7 @@ impl YuvGlRenderer {
             has_uploaded_frame: false,
             frame_size: [0, 0],
             color_params: YuvColorParams::default(),
+            rotation_quarters: 0,
         };
         if let Some(gl) = gl {
             renderer.ensure_gl(gl);
@@ -147,8 +172,24 @@ impl YuvGlRenderer {
         }
         self.pending_frame = None;
         self.has_uploaded_frame = false;
-        self.frame_size = [info.width, info.height];
+        let cw = if info.coded_width > 0 {
+            info.coded_width
+        } else {
+            info.width
+        };
+        let ch = if info.coded_height > 0 {
+            info.coded_height
+        } else {
+            info.height
+        };
+        self.frame_size = [cw, ch];
         self.color_params = YuvColorParams::from_media(info);
+        self.rotation_quarters = info.rotation_quarters % 4;
+    }
+
+    /// Update the total clockwise 90-degree rotation quarters (`0..=3`).
+    pub fn set_rotation_quarters(&mut self, quarters: u8) {
+        self.rotation_quarters = quarters % 4;
     }
 
     /// Queue the newest decoded YUV frame for GPU upload on the next render pass.
@@ -165,7 +206,7 @@ impl YuvGlRenderer {
         self.has_uploaded_frame || self.pending_frame.is_some()
     }
 
-    pub fn paint(&mut self, gl: &glow::Context) {
+    pub fn paint(&mut self, info: &egui::PaintCallbackInfo, gl: &glow::Context) {
         if !self.ensure_gl(gl) {
             return;
         }
@@ -186,16 +227,48 @@ impl YuvGlRenderer {
             return;
         }
 
+        let viewport_px = info.viewport_in_pixels();
+        let clip_px = info.clip_rect_in_pixels();
+        if viewport_px.width_px <= 0
+            || viewport_px.height_px <= 0
+            || clip_px.width_px <= 0
+            || clip_px.height_px <= 0
+        {
+            return;
+        }
+
         let Some(res) = self.gl_res.as_mut() else {
             return;
         };
 
+        let rot_q = self.rotation_quarters % 4;
+
         unsafe {
+            gl.viewport(
+                viewport_px.left_px,
+                viewport_px.from_bottom_px,
+                viewport_px.width_px,
+                viewport_px.height_px,
+            );
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                clip_px.left_px,
+                clip_px.from_bottom_px,
+                clip_px.width_px,
+                clip_px.height_px,
+            );
+
             gl.disable(glow::BLEND);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
 
             gl.use_program(Some(res.program));
+
+            if res.uploaded_rot_quarters != Some(rot_q) {
+                let [c, s] = rotation_quarters_cos_sin(rot_q);
+                gl.uniform_2_f32(res.u_rot_cs.as_ref(), c, s);
+                res.uploaded_rot_quarters = Some(rot_q);
+            }
 
             if res.uploaded_color != Some(self.color_params) {
                 let s = self.color_params.yuv_scale;
@@ -224,13 +297,14 @@ impl YuvGlRenderer {
                 gl.bind_buffer(glow::ARRAY_BUFFER, None);
             }
 
-            // Leave active texture on unit 0 as expected by egui_glow.
+            // Restore GL state expected by subsequent `egui_glow` primitives (overlays, toasts, borders).
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.enable(glow::BLEND);
         }
     }
 
@@ -277,9 +351,9 @@ pub fn build_paint_callback(
     let renderer = Arc::clone(renderer);
     egui::PaintCallback {
         rect: target_rect,
-        callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
             if let Ok(mut guard) = renderer.lock() {
-                guard.paint(painter.gl());
+                guard.paint(&info, painter.gl());
             }
         })),
     }
@@ -356,6 +430,7 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
         let u_tex_y = gl.get_uniform_location(program, "u_tex_y");
         let u_tex_u = gl.get_uniform_location(program, "u_tex_u");
         let u_tex_v = gl.get_uniform_location(program, "u_tex_v");
+        let u_rot_cs = gl.get_uniform_location(program, "u_rot_cs");
         let u_yuv_scale = gl.get_uniform_location(program, "u_yuv_scale");
         let u_chroma_coeffs = gl.get_uniform_location(program, "u_chroma_coeffs");
 
@@ -364,6 +439,7 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
         gl.uniform_1_i32(u_tex_y.as_ref(), 0);
         gl.uniform_1_i32(u_tex_u.as_ref(), 1);
         gl.uniform_1_i32(u_tex_v.as_ref(), 2);
+        gl.uniform_2_f32(u_rot_cs.as_ref(), 1.0, 0.0);
         gl.use_program(None);
 
         Ok(GlResources {
@@ -372,6 +448,7 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
             vbo,
             a_pos,
             a_uv,
+            u_rot_cs,
             u_yuv_scale,
             u_chroma_coeffs,
             tex_y,
@@ -380,6 +457,7 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
             use_r8: is_new,
             allocated_size: [0, 0],
             uploaded_color: None,
+            uploaded_rot_quarters: Some(0),
         })
     }
 }
@@ -545,6 +623,8 @@ unsafe fn upload_single_plane(
 }
 
 const VERT_SHADER: &str = r#"
+uniform vec2 u_rot_cs;
+
 #if NEW_SHADER_INTERFACE
     in vec2 a_pos;
     in vec2 a_uv;
@@ -556,7 +636,11 @@ const VERT_SHADER: &str = r#"
 #endif
 
 void main() {
-    v_uv = a_uv;
+    vec2 d = a_uv - vec2(0.5, 0.5);
+    v_uv = vec2(
+        0.5 + u_rot_cs.x * d.x + u_rot_cs.y * d.y,
+        0.5 - u_rot_cs.y * d.x + u_rot_cs.x * d.y
+    );
     gl_Position = vec4(a_pos, 0.0, 1.0);
 }
 "#;
@@ -617,6 +701,9 @@ mod tests {
             bit_rate: None,
             width: w,
             height: h,
+            coded_width: w,
+            coded_height: h,
+            rotation_quarters: 0,
             fps: 30.0,
             video_codec: "H264".into(),
             video_profile: None,
@@ -661,5 +748,27 @@ mod tests {
             Some("tv"),
         ));
         assert_ne!(uhd.chroma_coeffs, full.chroma_coeffs);
+    }
+
+    #[test]
+    fn test_uv_clockwise_rotation_matches_ffmpeg_display_matrix() {
+        // 90° CW (`quarters = 1`): top-left of screen (0,0) samples bottom-left of coded frame (0,1);
+        // top-right of screen (1,0) samples top-left of coded frame (0,0).
+        let tl_90 = rotate_uv_clockwise([0.0, 0.0], 1);
+        let tr_90 = rotate_uv_clockwise([1.0, 0.0], 1);
+        let bl_90 = rotate_uv_clockwise([0.0, 1.0], 1);
+        let br_90 = rotate_uv_clockwise([1.0, 1.0], 1);
+        assert!((tl_90[0] - 0.0).abs() < 1e-6 && (tl_90[1] - 1.0).abs() < 1e-6);
+        assert!((tr_90[0] - 0.0).abs() < 1e-6 && (tr_90[1] - 0.0).abs() < 1e-6);
+        assert!((bl_90[0] - 1.0).abs() < 1e-6 && (bl_90[1] - 1.0).abs() < 1e-6);
+        assert!((br_90[0] - 1.0).abs() < 1e-6 && (br_90[1] - 0.0).abs() < 1e-6);
+
+        // 270° CW / 90° CCW (`quarters = 3`): top-left of screen (0,0) samples top-right of coded frame (1,0).
+        let tl_270 = rotate_uv_clockwise([0.0, 0.0], 3);
+        assert!((tl_270[0] - 1.0).abs() < 1e-6 && (tl_270[1] - 0.0).abs() < 1e-6);
+
+        // 180° (`quarters = 2`): top-left of screen (0,0) samples bottom-right of coded frame (1,1).
+        let tl_180 = rotate_uv_clockwise([0.0, 0.0], 2);
+        assert!((tl_180[0] - 1.0).abs() < 1e-6 && (tl_180[1] - 1.0).abs() < 1e-6);
     }
 }

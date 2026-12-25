@@ -413,8 +413,16 @@ pub struct MediaInfo {
     pub duration: f64,
     pub bit_rate: Option<u64>,
 
+    /// Display width after applying container/stream rotation metadata.
     pub width: u32,
+    /// Display height after applying container/stream rotation metadata.
     pub height: u32,
+    /// Raw coded stream width output by `ffmpeg -noautorotate`.
+    pub coded_width: u32,
+    /// Raw coded stream height output by `ffmpeg -noautorotate`.
+    pub coded_height: u32,
+    /// Clockwise 90-degree rotation quarters (`0..=3`) derived from Display Matrix / `tags.rotate`.
+    pub rotation_quarters: u8,
     pub fps: f64,
     pub video_codec: String,
     pub video_profile: Option<String>,
@@ -454,20 +462,31 @@ impl MediaInfo {
         }
     }
 
-    /// Return native video dimensions when they fit within `max_w x max_h` (e.g. GPU max texture limit),
-    /// only scaling down proportionally when the source exceeds hardware limits.
+    /// Return native coded video dimensions (`coded_width x coded_height`) when they fit within
+    /// `max_w x max_h` (e.g. GPU max texture limit), only scaling down proportionally when the
+    /// coded frame exceeds hardware limits.
     pub fn decode_dimensions(&self, max_w: u32, max_h: u32) -> (u32, u32) {
-        if self.width == 0 || self.height == 0 {
+        let src_w = if self.coded_width > 0 {
+            self.coded_width
+        } else {
+            self.width
+        };
+        let src_h = if self.coded_height > 0 {
+            self.coded_height
+        } else {
+            self.height
+        };
+        if src_w == 0 || src_h == 0 {
             return (640, 360);
         }
-        if self.width <= max_w && self.height <= max_h {
-            return (self.width, self.height);
+        if src_w <= max_w && src_h <= max_h {
+            return (src_w, src_h);
         }
-        let scale_w = max_w as f64 / self.width as f64;
-        let scale_h = max_h as f64 / self.height as f64;
+        let scale_w = max_w as f64 / src_w as f64;
+        let scale_h = max_h as f64 / src_h as f64;
         let scale = scale_w.min(scale_h).min(1.0);
-        let mut w = (self.width as f64 * scale).round() as u32;
-        let mut h = (self.height as f64 * scale).round() as u32;
+        let mut w = (src_w as f64 * scale).round() as u32;
+        let mut h = (src_h as f64 * scale).round() as u32;
         // Ensure even dimensions when downscaling via FFmpeg scale filter
         w = (w & !1).max(2);
         h = (h & !1).max(2);
@@ -489,8 +508,27 @@ struct FfprobeFormat {
     bit_rate: Option<String>,
 }
 
+fn deserialize_opt_f64_num_or_str<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        Num(f64),
+        Str(String),
+    }
+
+    Ok(match Option::<NumOrStr>::deserialize(deserializer)? {
+        Some(NumOrStr::Num(v)) => v.is_finite().then_some(v),
+        Some(NumOrStr::Str(s)) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        None => None,
+    })
+}
+
 #[derive(Deserialize)]
 struct FfprobeSideData {
+    #[serde(default, deserialize_with = "deserialize_opt_f64_num_or_str")]
     rotation: Option<f64>,
 }
 
@@ -520,20 +558,29 @@ struct FfprobeStream {
 }
 
 impl FfprobeStream {
-    /// Returns true if the stream carries a ±90° / ±270° rotation matrix or tag,
-    /// which causes FFmpeg's default `-autorotate` to swap output width and height.
-    fn swaps_display_dimensions(&self) -> bool {
-        let angle = self
+    /// Clockwise 90-degree rotation quarters (`0..=3`) needed to display the raw coded frame upright.
+    /// - `side_data_list[].rotation` in FFmpeg Display Matrix is counter-clockwise (CCW) degrees, so `-deg` is CW.
+    /// - Legacy `tags.rotate` is clockwise (CW) degrees.
+    fn clockwise_rotation_quarters(&self) -> u8 {
+        let cw_deg = if let Some(ccw_deg) = self
             .side_data_list
             .as_deref()
             .and_then(|list| list.iter().find_map(|sd| sd.rotation))
-            .or_else(|| {
-                self.tags
-                    .as_ref()
-                    .and_then(|t| t.rotate.as_deref())
-                    .and_then(|s| s.parse::<f64>().ok())
-            });
-        angle.is_some_and(|deg| (deg.round() as i32).rem_euclid(180) == 90)
+        {
+            -ccw_deg
+        } else if let Some(tag_cw_deg) = self
+            .tags
+            .as_ref()
+            .and_then(|t| t.rotate.as_deref())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            tag_cw_deg
+        } else {
+            return 0;
+        };
+
+        let quarters = ((cw_deg / 90.0).round() as i32).rem_euclid(4);
+        quarters as u8
     }
 }
 
@@ -610,12 +657,13 @@ pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaInfo, String
         .map(|s| s.to_uppercase())
         .unwrap_or_else(|| "UNKNOWN".to_string());
 
-    let raw_w = video.width.unwrap_or(0);
-    let raw_h = video.height.unwrap_or(0);
-    let (width, height) = if video.swaps_display_dimensions() {
-        (raw_h, raw_w)
+    let coded_width = video.width.unwrap_or(0);
+    let coded_height = video.height.unwrap_or(0);
+    let rotation_quarters = video.clockwise_rotation_quarters();
+    let (width, height) = if rotation_quarters % 2 == 1 {
+        (coded_height, coded_width)
     } else {
-        (raw_w, raw_h)
+        (coded_width, coded_height)
     };
 
     Ok(MediaInfo {
@@ -627,6 +675,9 @@ pub fn probe_media(tools: &FfmpegTools, path: &Path) -> Result<MediaInfo, String
         bit_rate,
         width,
         height,
+        coded_width,
+        coded_height,
+        rotation_quarters,
         fps,
         video_codec: video
             .codec_name
@@ -1097,8 +1148,11 @@ mod tests {
             file_size: 0,
             duration: 10.0,
             bit_rate: None,
-            width: 1920,
-            height: 1080,
+            width: 1080,
+            height: 1920,
+            coded_width: 1920,
+            coded_height: 1080,
+            rotation_quarters: 1,
             fps: 30.0,
             video_codec: "H264".into(),
             video_profile: None,
@@ -1117,6 +1171,25 @@ mod tests {
         assert_eq!(info.decode_dimensions(640, 360), (640, 360));
         assert_eq!(info.decode_dimensions(2560, 1440), (1920, 1080));
         assert_eq!(info.resolution_badge(), "1080p");
+
+        // Verify ffprobe Display Matrix (CCW number/string) vs tags.rotate (CW) conversion.
+        let s_ccw_str: FfprobeStream = serde_json::from_str(
+            r#"{"side_data_list":[{"rotation":"-90"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s_ccw_str.clockwise_rotation_quarters(), 1);
+
+        let s_ccw_num: FfprobeStream = serde_json::from_str(
+            r#"{"side_data_list":[{"rotation":90.0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s_ccw_num.clockwise_rotation_quarters(), 3);
+
+        let s_tag: FfprobeStream = serde_json::from_str(
+            r#"{"tags":{"rotate":"90"}}"#,
+        )
+        .unwrap();
+        assert_eq!(s_tag.clockwise_rotation_quarters(), 1);
     }
 
     #[test]
@@ -1155,6 +1228,8 @@ mod tests {
         let info = probe_media(&tools, &sample).expect("probe_media failed");
         assert_eq!(info.width, 320);
         assert_eq!(info.height, 180);
+        assert_eq!((info.coded_width, info.coded_height), (320, 180));
+        assert_eq!(info.rotation_quarters, 0);
         assert_eq!(info.video_codec, "H264");
         assert!(info.has_audio);
         assert_eq!(info.audio_codec.as_deref(), Some("AAC"));
@@ -1220,7 +1295,7 @@ mod tests {
         assert!((kfs[1] - 1.0).abs() < 1e-3);
         assert!((kfs[2] - 2.0).abs() < 1e-3);
 
-        // Verify 90-degree Display Matrix rotation swaps probed display dimensions to match FFmpeg's autorotate.
+        // Verify Display Matrix rotation (-90 CCW == 90 CW) keeps coded dimensions 320x180 while display is 180x320.
         let rot_sample = std::env::temp_dir().join("simple_video_player_rot90_test.mp4");
         let rot_status = tools
             .command_ffmpeg()
@@ -1230,7 +1305,7 @@ mod tests {
                 "error",
                 "-y",
                 "-display_rotation:v:0",
-                "90",
+                "-90",
                 "-i",
             ])
             .arg(&gop_sample)
@@ -1242,6 +1317,19 @@ mod tests {
 
         let rot_info = probe_media(&tools, &rot_sample).expect("probe_media failed on rotated mp4");
         assert_eq!((rot_info.width, rot_info.height), (180, 320));
+        assert_eq!((rot_info.coded_width, rot_info.coded_height), (320, 180));
+        assert_eq!(rot_info.rotation_quarters, 1);
+
+        // Verify `-noautorotate` outputs exact coded 320x180 yuv420p plane byte length.
+        let raw_yuv = tools
+            .command_ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-noautorotate", "-i"])
+            .arg(&rot_sample)
+            .args(["-frames:v", "1", "-an", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+            .output()
+            .expect("ffmpeg -noautorotate decode failed");
+        assert!(raw_yuv.status.success());
+        assert_eq!(raw_yuv.stdout.len(), 320 * 180 + 2 * 160 * 90);
 
         let _ = std::fs::remove_file(&rot_sample);
         let _ = std::fs::remove_file(&gop_sample);

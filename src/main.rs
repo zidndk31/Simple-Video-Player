@@ -25,6 +25,16 @@ const SPEED_MAX: f64 = 4.0;
 const SPEED_STEP: f64 = 0.1;
 const SUPPORTED_EXTENSIONS: [&str; 6] = ["mp4", "mkv", "mov", "avi", "webm", "m4v"];
 
+// Hint Windows hybrid GPU drivers (AMD PowerXpress / Hybrid Graphics & NVIDIA Optimus) to bind
+// the OpenGL context consistently to the high-performance discrete GPU.
+#[cfg(windows)]
+#[no_mangle]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+
+#[cfg(windows)]
+#[no_mangle]
+pub static NvOptimusEnablement: u32 = 0x0000_0001;
+
 fn load_app_icon() -> egui::IconData {
     egui::IconData {
         rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
@@ -45,7 +55,7 @@ fn main() -> eframe::Result<()> {
             .with_title("Simple Video Player")
             .with_icon(load_app_icon())
             .with_inner_size([1120.0, 700.0])
-            .with_min_inner_size([680.0, 440.0])
+            .with_min_inner_size([360.0, 360.0])
             .with_decorations(false)
             .with_resizable(true)
             .with_drag_and_drop(true),
@@ -58,11 +68,16 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             apply_dark_mint_theme(&cc.egui_ctx);
             instance_guard.set_context(cc.egui_ctx.clone());
+            #[cfg(windows)]
+            let win_hwnd = extract_win32_hwnd(cc);
+            #[cfg(not(windows))]
+            let win_hwnd = 0_isize;
             Ok(Box::new(VideoPlayerApp::new(
                 initial_file,
                 instance_guard,
                 cc.egui_ctx.clone(),
                 cc.gl.as_ref(),
+                win_hwnd,
             )))
         }),
     )
@@ -70,15 +85,36 @@ fn main() -> eframe::Result<()> {
 
 type DiscoverySlot = Arc<Mutex<Option<Option<FfmpegTools>>>>;
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+struct WinSavedFloatingRect {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+
 struct VideoPlayerApp {
     instance_guard: SingleInstanceGuard,
     engine: Option<PlayerEngine>,
     discovering_ffmpeg: Option<DiscoverySlot>,
     yuv_renderer: Arc<Mutex<YuvGlRenderer>>,
-    video_size: Vec2,
+    coded_video_size: Vec2,
+    media_rotation_quarters: u8,
+    user_rotation_quarters: u8,
 
     show_info: bool,
     is_fullscreen: bool,
+    pending_enter_fullscreen: bool,
+    restore_maximized_after_fullscreen: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    win_hwnd: isize,
+    #[cfg(windows)]
+    win_custom_maximized: bool,
+    #[cfg(windows)]
+    win_custom_fullscreen: bool,
+    #[cfg(windows)]
+    win_saved_floating_rect: Option<WinSavedFloatingRect>,
     dragging_seek: bool,
     seek_preview_secs: f64,
 
@@ -115,15 +151,27 @@ impl VideoPlayerApp {
         instance_guard: SingleInstanceGuard,
         ctx: egui::Context,
         gl: Option<&Arc<eframe::glow::Context>>,
+        win_hwnd: isize,
     ) -> Self {
         Self {
             instance_guard,
             engine: None,
             discovering_ffmpeg: Some(spawn_ffmpeg_discovery(ctx)),
             yuv_renderer: YuvGlRenderer::new(gl),
-            video_size: Vec2::ZERO,
+            coded_video_size: Vec2::ZERO,
+            media_rotation_quarters: 0,
+            user_rotation_quarters: 0,
             show_info: false,
             is_fullscreen: false,
+            pending_enter_fullscreen: false,
+            restore_maximized_after_fullscreen: false,
+            win_hwnd,
+            #[cfg(windows)]
+            win_custom_maximized: false,
+            #[cfg(windows)]
+            win_custom_fullscreen: false,
+            #[cfg(windows)]
+            win_saved_floating_rect: None,
             dragging_seek: false,
             seek_preview_secs: 0.0,
             error_message: None,
@@ -194,6 +242,82 @@ impl VideoPlayerApp {
         }
     }
 
+    fn total_rotation_quarters(&self) -> u8 {
+        (self.media_rotation_quarters + self.user_rotation_quarters) % 4
+    }
+
+    fn display_video_size(&self) -> Vec2 {
+        if self.total_rotation_quarters() % 2 == 1 {
+            vec2(self.coded_video_size.y, self.coded_video_size.x)
+        } else {
+            self.coded_video_size
+        }
+    }
+
+    fn sync_renderer_rotation(&self) {
+        let total = self.total_rotation_quarters();
+        if let Ok(mut renderer) = self.yuv_renderer.lock() {
+            renderer.set_rotation_quarters(total);
+        }
+    }
+
+    fn rotate_user(&mut self, clockwise: bool) {
+        let step = if clockwise { 1 } else { 3 };
+        self.user_rotation_quarters = (self.user_rotation_quarters + step) % 4;
+        self.sync_renderer_rotation();
+        let deg = (self.user_rotation_quarters as u16) * 90;
+        self.show_toast(format!("Rotation {deg}°"));
+    }
+
+    fn effective_is_maximized(&self, ctx: &egui::Context) -> bool {
+        let os_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        #[cfg(windows)]
+        {
+            os_max || self.win_custom_maximized
+        }
+        #[cfg(not(windows))]
+        {
+            os_max
+        }
+    }
+
+    fn toggle_maximize(&mut self, ctx: &egui::Context) {
+        if self.is_fullscreen {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if self.win_hwnd != 0 {
+                if self.win_custom_maximized {
+                    self.win_custom_maximized = false;
+                    if let Some(saved) = self.win_saved_floating_rect {
+                        win32_apply_window_rect(self.win_hwnd, saved, false);
+                    }
+                } else {
+                    let os_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    if os_max {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    } else {
+                        if let Some(curr) = win32_get_window_rect(self.win_hwnd) {
+                            self.win_saved_floating_rect = Some(curr);
+                        }
+                        if let Some(work_bounds) = win32_monitor_bounds(self.win_hwnd, false) {
+                            self.win_custom_maximized = true;
+                            win32_apply_window_rect(self.win_hwnd, work_bounds, false);
+                        } else {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                        }
+                    }
+                }
+                ctx.request_repaint();
+                return;
+            }
+        }
+
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+    }
+
     fn load_path(&mut self, path: &Path, ctx: &egui::Context) {
         if self.engine.is_none() && self.discovering_ffmpeg.is_some() {
             self.pending_initial_file = Some(path.to_path_buf());
@@ -209,10 +333,22 @@ impl VideoPlayerApp {
         match probe_media(engine.tools(), path) {
             Ok(info) => {
                 self.error_message = None;
+                self.media_rotation_quarters = info.rotation_quarters % 4;
+                self.user_rotation_quarters = 0;
                 if let Ok(mut renderer) = self.yuv_renderer.lock() {
                     renderer.reset_for_media(&info);
                 }
-                self.video_size = Vec2::new(info.width.max(1) as f32, info.height.max(1) as f32);
+                let cw = if info.coded_width > 0 {
+                    info.coded_width
+                } else {
+                    info.width
+                };
+                let ch = if info.coded_height > 0 {
+                    info.coded_height
+                } else {
+                    info.height
+                };
+                self.coded_video_size = Vec2::new(cw.max(1) as f32, ch.max(1) as f32);
                 self.dragging_seek = false;
                 let file_name = info.file_name.clone();
                 engine.load(info, ctx.clone());
@@ -229,8 +365,114 @@ impl VideoPlayerApp {
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        self.is_fullscreen = !self.is_fullscreen;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+        #[cfg(windows)]
+        if self.win_hwnd != 0 {
+            if !self.is_fullscreen {
+                let was_custom_max = self.win_custom_maximized;
+                let was_os_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                self.restore_maximized_after_fullscreen = was_custom_max || was_os_max;
+                if !was_custom_max && !was_os_max {
+                    if let Some(curr) = win32_get_window_rect(self.win_hwnd) {
+                        self.win_saved_floating_rect = Some(curr);
+                    }
+                }
+                if was_os_max {
+                    self.win_custom_maximized = false;
+                    self.pending_enter_fullscreen = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    ctx.request_repaint();
+                    return;
+                }
+                if let Some(fs_bounds) = win32_monitor_bounds(self.win_hwnd, true) {
+                    self.win_custom_maximized = false;
+                    self.win_custom_fullscreen = true;
+                    self.is_fullscreen = true;
+                    win32_apply_window_rect(self.win_hwnd, fs_bounds, true);
+                    ctx.request_repaint();
+                    return;
+                }
+            } else if self.win_custom_fullscreen {
+                self.pending_enter_fullscreen = false;
+                self.win_custom_fullscreen = false;
+                self.is_fullscreen = false;
+                if self.restore_maximized_after_fullscreen {
+                    self.restore_maximized_after_fullscreen = false;
+                    if let Some(work_bounds) = win32_monitor_bounds(self.win_hwnd, false) {
+                        self.win_custom_maximized = true;
+                        win32_apply_window_rect(self.win_hwnd, work_bounds, false);
+                    } else if let Some(saved) = self.win_saved_floating_rect {
+                        win32_apply_window_rect(self.win_hwnd, saved, false);
+                    }
+                } else if let Some(saved) = self.win_saved_floating_rect {
+                    win32_apply_window_rect(self.win_hwnd, saved, false);
+                }
+                ctx.request_repaint();
+                return;
+            }
+        }
+
+        if !self.is_fullscreen {
+            let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            self.restore_maximized_after_fullscreen = is_maximized;
+            if is_maximized {
+                // Step 1 of 2: unmaximize first so frameless fullscreen bounds don't misalign on Windows winit.
+                self.pending_enter_fullscreen = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                ctx.request_repaint();
+            } else {
+                self.pending_enter_fullscreen = false;
+                self.is_fullscreen = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            }
+        } else {
+            self.pending_enter_fullscreen = false;
+            self.is_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            if self.restore_maximized_after_fullscreen {
+                self.restore_maximized_after_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
+    }
+
+    fn sync_window_modes(&mut self, ctx: &egui::Context) {
+        if self.pending_enter_fullscreen {
+            let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            if !is_maximized {
+                self.pending_enter_fullscreen = false;
+                #[cfg(windows)]
+                if self.win_hwnd != 0 {
+                    if let Some(fs_bounds) = win32_monitor_bounds(self.win_hwnd, true) {
+                        self.win_custom_fullscreen = true;
+                        self.is_fullscreen = true;
+                        win32_apply_window_rect(self.win_hwnd, fs_bounds, true);
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+                self.is_fullscreen = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            } else {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        #[cfg(windows)]
+        if self.win_custom_fullscreen {
+            self.is_fullscreen = true;
+            return;
+        }
+
+        if let Some(os_fs) = ctx.input(|i| i.viewport().fullscreen) {
+            if os_fs != self.is_fullscreen {
+                self.is_fullscreen = os_fs;
+                if !os_fs && self.restore_maximized_after_fullscreen {
+                    self.restore_maximized_after_fullscreen = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+            }
+        }
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -249,7 +491,9 @@ impl VideoPlayerApp {
             up,
             down,
             key_m,
+            key_r,
             enter,
+            f11,
             escape,
         ) = ctx.input(|i| {
             (
@@ -260,7 +504,9 @@ impl VideoPlayerApp {
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::M),
+                i.key_pressed(egui::Key::R),
                 i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::F11),
                 i.key_pressed(egui::Key::Escape),
             )
         });
@@ -268,8 +514,11 @@ impl VideoPlayerApp {
         if escape && self.is_fullscreen {
             self.toggle_fullscreen(ctx);
         }
-        if enter {
+        if enter || f11 {
             self.toggle_fullscreen(ctx);
+        }
+        if key_r && self.engine.as_ref().is_some_and(|e| e.media().is_some()) {
+            self.rotate_user(!shift);
         }
 
         let mut flash_state: Option<bool> = None;
@@ -330,7 +579,7 @@ impl VideoPlayerApp {
             }
 
             if let Some(frame) = engine.take_frame() {
-                self.video_size = Vec2::new(frame.width as f32, frame.height as f32);
+                self.coded_video_size = Vec2::new(frame.width as f32, frame.height as f32);
                 let pool = engine.frame_pool();
                 if let Ok(mut renderer) = self.yuv_renderer.lock() {
                     renderer.queue_frame(frame, pool);
@@ -359,7 +608,7 @@ impl VideoPlayerApp {
         let controls_enabled = self.engine.is_some();
         let is_looping = self.engine.as_ref().is_some_and(|e| e.is_looping());
         let is_hw_accel = self.engine.as_ref().is_some_and(|e| e.is_hw_accel());
-        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let is_maximized = self.effective_is_maximized(ctx);
 
         let mut action_toggle_loop = false;
         let mut action_toggle_hw = false;
@@ -576,13 +825,21 @@ impl VideoPlayerApp {
 
         // Apply deferred title bar actions outside UI borrow.
         if action_start_drag {
+            #[cfg(windows)]
+            if self.win_custom_maximized {
+                // Restore floating size under cursor when dragging out of custom-maximized state.
+                self.win_custom_maximized = false;
+                if let Some(saved) = self.win_saved_floating_rect {
+                    win32_restore_rect_for_drag(self.win_hwnd, saved);
+                }
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         if action_minimize {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
         if action_toggle_maximize {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            self.toggle_maximize(ctx);
         }
         if action_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -637,6 +894,7 @@ impl VideoPlayerApp {
         let hw_accel = self.engine.as_ref().is_some_and(|e| e.is_hw_accel());
         let hw_backend = self.engine.as_ref().and_then(|e| e.hw_backend());
         let hw_error = self.engine.as_ref().and_then(|e| e.hw_error());
+        let disp_size = self.display_video_size();
 
         egui::SidePanel::right("info_panel")
             .exact_width(276.0)
@@ -676,7 +934,17 @@ impl VideoPlayerApp {
                             if let Some(profile) = &info.video_profile {
                                 info_row(ui, "Profile", profile);
                             }
-                            info_row(ui, "Resolution", &format!("{} × {}", info.width, info.height));
+                            let shown_w = if disp_size.x > 0.0 {
+                                disp_size.x as u32
+                            } else {
+                                info.width
+                            };
+                            let shown_h = if disp_size.y > 0.0 {
+                                disp_size.y as u32
+                            } else {
+                                info.height
+                            };
+                            info_row(ui, "Resolution", &format!("{shown_w} × {shown_h}"));
                             info_row(ui, "Frame Rate", &format!("{:.2} fps", info.fps));
                             if let Some(pix) = &info.pix_fmt {
                                 info_row(ui, "Pixel Format", pix);
@@ -753,7 +1021,8 @@ impl VideoPlayerApp {
                         shortcut_row(ui, "← / →", "Seek ±5s (Shift ±15s)");
                         shortcut_row(ui, "↑ / ↓", "Volume ±5%");
                         shortcut_row(ui, "M", "Mute / Unmute");
-                        shortcut_row(ui, "Enter", "Fullscreen");
+                        shortcut_row(ui, "R", "Rotate 90° (Shift -90°)");
+                        shortcut_row(ui, "Enter / F11", "Fullscreen (Esc exit)");
                     });
 
                     ui.add_space(14.0);
@@ -1019,7 +1288,7 @@ impl VideoPlayerApp {
                         let fs_r = draw_icon_button(ui, 30.0, self.is_fullscreen, |p, r, c| {
                             icons::draw_fullscreen(p, r, c, self.is_fullscreen);
                         });
-                        if fs_r.on_hover_text("Fullscreen (Enter)").clicked() {
+                        if fs_r.on_hover_text("Fullscreen (Enter / F11)").clicked() {
                             action_toggle_fullscreen = true;
                         }
 
@@ -1111,6 +1380,7 @@ impl VideoPlayerApp {
         let has_media = self.engine.as_ref().is_some_and(|e| e.media().is_some());
         let is_discovering = self.discovering_ffmpeg.is_some();
         let ffmpeg_ok = self.engine.is_some() || is_discovering;
+        let disp_video_size = self.display_video_size();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Palette::CANVAS_BG))
@@ -1134,10 +1404,13 @@ impl VideoPlayerApp {
                     if has_frame {
                         let bounds = if self.is_fullscreen {
                             avail_rect
-                        } else {
+                        } else if avail_rect.width() > 14.0 && avail_rect.height() > 14.0 {
                             avail_rect.shrink(6.0)
+                        } else {
+                            avail_rect
                         };
-                        let target = fit_aspect_rect(bounds, self.video_size);
+                        let fitted = fit_aspect_rect(bounds, disp_video_size);
+                        let target = snap_rect_to_pixels(fitted, bounds, ctx.pixels_per_point());
                         if target.width() > 1.0 && target.height() > 1.0 {
                             ui.painter().add(video_gl::build_paint_callback(
                                 target,
@@ -1413,6 +1686,7 @@ impl VideoPlayerApp {
 
 impl eframe::App for VideoPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_window_modes(ctx);
         self.poll_ffmpeg_discovery();
         self.handle_ipc_messages(ctx);
 
@@ -1422,7 +1696,7 @@ impl eframe::App for VideoPlayerApp {
             }
         }
 
-        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let is_maximized = self.effective_is_maximized(ctx);
         if !self.is_fullscreen && !is_maximized {
             handle_window_resize_edges(ctx);
         }
@@ -1526,12 +1800,45 @@ fn handle_window_resize_edges(ctx: &egui::Context) {
 }
 
 fn fit_aspect_rect(container: Rect, media_size: Vec2) -> Rect {
-    if media_size.x <= 0.0 || media_size.y <= 0.0 {
+    if container.width() <= 0.0
+        || container.height() <= 0.0
+        || !container.width().is_finite()
+        || !container.height().is_finite()
+    {
+        return Rect::from_min_size(container.min, Vec2::ZERO);
+    }
+    if media_size.x <= 0.0
+        || media_size.y <= 0.0
+        || !media_size.x.is_finite()
+        || !media_size.y.is_finite()
+    {
         return container;
     }
     let scale = (container.width() / media_size.x).min(container.height() / media_size.y);
+    if scale <= 0.0 || !scale.is_finite() {
+        return Rect::from_min_size(container.min, Vec2::ZERO);
+    }
     let size = media_size * scale;
-    Rect::from_center_size(container.center(), size)
+    Rect::from_center_size(container.center(), size).intersect(container)
+}
+
+/// Snap a logical `egui::Rect` onto physical pixel boundaries so fractional Windows DPI scales
+/// (`125%`, `150%`, `175%`) never clip or shear 1px off the OpenGL video viewport.
+fn snap_rect_to_pixels(rect: Rect, bounds: Rect, pixels_per_point: f32) -> Rect {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Rect::from_min_size(rect.min, Vec2::ZERO);
+    }
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let min_x = (rect.min.x * ppp).round() / ppp;
+    let min_y = (rect.min.y * ppp).round() / ppp;
+    let max_x = (rect.max.x * ppp).round() / ppp;
+    let max_y = (rect.max.y * ppp).round() / ppp;
+    Rect::from_min_max(pos2(min_x, min_y), pos2(max_x.max(min_x), max_y.max(min_y)))
+        .intersect(bounds)
 }
 
 fn draw_mint_slider(
@@ -1968,4 +2275,448 @@ fn shortcut_row(ui: &mut egui::Ui, key: &str, desc: &str) {
                 .color(Palette::TEXT_MUTED),
         );
     });
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawPixelRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Choose a 1-pixel overscan edge on `target` that does not cross into any adjacent monitor in `others`.
+/// Making a borderless OpenGL window 1px larger than `rcMonitor`/`rcWork` keeps it on Windows 11 DWM's
+/// composed desktop path instead of promoting it to DirectFlip / independent MPO hardware scanout,
+/// which otherwise corrupts OpenGL framebuffers on rotated portrait monitors driven by an iGPU (CASO).
+#[cfg(any(windows, test))]
+fn compute_dwm_safe_overscan_rect(
+    target: RawPixelRect,
+    full_monitor: RawPixelRect,
+    others: &[RawPixelRect],
+) -> (i32, i32, i32, i32) {
+    let base_w = (target.right - target.left).max(1);
+    let base_h = (target.bottom - target.top).max(1);
+
+    let overlaps_any = |cand: RawPixelRect| -> bool {
+        others.iter().any(|m| {
+            cand.left < m.right
+                && cand.right > m.left
+                && cand.top < m.bottom
+                && cand.bottom > m.top
+        })
+    };
+
+    // Prefer extending off the outer edge of `full_monitor` (never across an internal taskbar edge
+    // and never bleeding 1px onto a neighbor monitor).
+    let candidates = [
+        // 1. Extend bottom edge by +1px if target touches the monitor's bottom edge
+        (
+            target.bottom == full_monitor.bottom,
+            RawPixelRect {
+                bottom: target.bottom + 1,
+                ..target
+            },
+        ),
+        // 2. Extend top edge by -1px if target touches the monitor's top edge
+        (
+            target.top == full_monitor.top,
+            RawPixelRect {
+                top: target.top - 1,
+                ..target
+            },
+        ),
+        // 3. Extend right edge by +1px if target touches the monitor's right edge
+        (
+            target.right == full_monitor.right,
+            RawPixelRect {
+                right: target.right + 1,
+                ..target
+            },
+        ),
+        // 4. Extend left edge by -1px if target touches the monitor's left edge
+        (
+            target.left == full_monitor.left,
+            RawPixelRect {
+                left: target.left - 1,
+                ..target
+            },
+        ),
+    ];
+
+    for (touches_outer_edge, cand) in candidates {
+        if touches_outer_edge && !overlaps_any(cand) {
+            return (
+                cand.left,
+                cand.top,
+                (cand.right - cand.left).max(1),
+                (cand.bottom - cand.top).max(1),
+            );
+        }
+    }
+
+    // Fallback if surrounded on all 4 sides: extend bottom by +1px.
+    (target.left, target.top, base_w, base_h + 1)
+}
+
+#[cfg(windows)]
+fn extract_win32_hwnd(_cc: &eframe::CreationContext<'_>) -> isize {
+    win32_find_process_window()
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Win32Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Win32Point {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct Win32MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Win32Rect,
+    rc_work: Win32Rect,
+    dw_flags: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn GetActiveWindow() -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowRect(hwnd: isize, lp_rect: *mut Win32Rect) -> i32;
+    fn GetCursorPos(lp_point: *mut Win32Point) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+    fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut Win32MonitorInfo) -> i32;
+    fn EnumDisplayMonitors(
+        hdc: isize,
+        lprc_clip: *const Win32Rect,
+        lpfn_enum: unsafe extern "system" fn(isize, isize, *mut Win32Rect, isize) -> i32,
+        dw_data: isize,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn win32_find_process_window() -> isize {
+    struct SearchCtx {
+        pid: u32,
+        found: isize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+        let mut win_pid = 0_u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+        }
+        if win_pid != ctx.pid {
+            return 1;
+        }
+        let mut buf = [0_u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+            if class_name == "Window Class" {
+                ctx.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let pid = std::process::id();
+    let active = unsafe { GetActiveWindow() };
+    if active != 0 {
+        let mut active_pid = 0_u32;
+        unsafe {
+            GetWindowThreadProcessId(active, &mut active_pid);
+        }
+        if active_pid == pid {
+            return active;
+        }
+    }
+
+    let mut search = SearchCtx { pid, found: 0 };
+    unsafe {
+        EnumWindows(enum_proc, &mut search as *mut SearchCtx as isize);
+    }
+    search.found
+}
+
+#[cfg(windows)]
+fn win32_get_window_rect(hwnd: isize) -> Option<WinSavedFloatingRect> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut r = Win32Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { GetWindowRect(hwnd, &mut r) };
+    if ok == 0 {
+        return None;
+    }
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(WinSavedFloatingRect {
+        left: r.left,
+        top: r.top,
+        width: w,
+        height: h,
+    })
+}
+
+#[cfg(windows)]
+fn win32_monitor_bounds(hwnd: isize, fullscreen: bool) -> Option<WinSavedFloatingRect> {
+    const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
+    if hwnd == 0 {
+        return None;
+    }
+
+    unsafe extern "system" fn collect_monitors(
+        hmon: isize,
+        _hdc: isize,
+        _rc: *mut Win32Rect,
+        data: isize,
+    ) -> i32 {
+        let list = unsafe { &mut *(data as *mut Vec<(isize, RawPixelRect)>) };
+        let mut info = Win32MonitorInfo {
+            cb_size: std::mem::size_of::<Win32MonitorInfo>() as u32,
+            rc_monitor: Win32Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: Win32Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+            list.push((
+                hmon,
+                RawPixelRect {
+                    left: info.rc_monitor.left,
+                    top: info.rc_monitor.top,
+                    right: info.rc_monitor.right,
+                    bottom: info.rc_monitor.bottom,
+                },
+            ));
+        }
+        1
+    }
+
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon == 0 {
+        return None;
+    }
+
+    let mut info = Win32MonitorInfo {
+        cb_size: std::mem::size_of::<Win32MonitorInfo>() as u32,
+        rc_monitor: Win32Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rc_work: Win32Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dw_flags: 0,
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut info) } == 0 {
+        return None;
+    }
+
+    let full_mon = RawPixelRect {
+        left: info.rc_monitor.left,
+        top: info.rc_monitor.top,
+        right: info.rc_monitor.right,
+        bottom: info.rc_monitor.bottom,
+    };
+    let target = if fullscreen {
+        full_mon
+    } else {
+        RawPixelRect {
+            left: info.rc_work.left,
+            top: info.rc_work.top,
+            right: info.rc_work.right,
+            bottom: info.rc_work.bottom,
+        }
+    };
+
+    let mut all_monitors: Vec<(isize, RawPixelRect)> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            0,
+            std::ptr::null(),
+            collect_monitors,
+            &mut all_monitors as *mut Vec<(isize, RawPixelRect)> as isize,
+        );
+    }
+    let others: Vec<RawPixelRect> = all_monitors
+        .into_iter()
+        .filter(|(h, _)| *h != hmon)
+        .map(|(_, r)| r)
+        .collect();
+
+    let (left, top, width, height) = compute_dwm_safe_overscan_rect(target, full_mon, &others);
+    Some(WinSavedFloatingRect {
+        left,
+        top,
+        width,
+        height,
+    })
+}
+
+#[cfg(windows)]
+fn win32_apply_window_rect(hwnd: isize, rect: WinSavedFloatingRect, activate_top: bool) {
+    const HWND_TOP: isize = 0;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    if hwnd == 0 {
+        return;
+    }
+    let flags = if activate_top {
+        SWP_FRAMECHANGED
+    } else {
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+            flags,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn win32_restore_rect_for_drag(hwnd: isize, saved: WinSavedFloatingRect) {
+    let mut pt = Win32Point {
+        x: saved.left + saved.width / 2,
+        y: saved.top + 20,
+    };
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    let restored = WinSavedFloatingRect {
+        left: pt.x - saved.width / 2,
+        top: (pt.y - 18).max(saved.top.min(pt.y - 18)),
+        width: saved.width,
+        height: saved.height,
+    };
+    win32_apply_window_rect(hwnd, restored, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fit_aspect_rect_and_pixel_snap_portrait_and_zero_bounds() {
+        // Portrait monitor (e.g. 1080x1920 at 150% DPI -> 720.0 x 1280.0 logical points)
+        let portrait_bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(720.0, 1280.0));
+
+        // 16:9 landscape video (3840x2160) on portrait monitor: letterboxed cleanly inside bounds
+        let fitted_land = fit_aspect_rect(portrait_bounds, vec2(3840.0, 2160.0));
+        assert!((fitted_land.width() - 720.0).abs() < 1e-3);
+        assert!((fitted_land.height() - 405.0).abs() < 1e-3);
+
+        let snapped = snap_rect_to_pixels(fitted_land, portrait_bounds, 1.5);
+        assert!(portrait_bounds.contains_rect(snapped));
+        // Physical pixel edges at 1.5x DPI must be exact integers
+        assert!(((snapped.min.y * 1.5).round() - snapped.min.y * 1.5).abs() < 1e-4);
+        assert!(((snapped.max.y * 1.5).round() - snapped.max.y * 1.5).abs() < 1e-4);
+
+        // 9:16 rotated smartphone video (1080x1920) fills portrait fullscreen edge-to-edge
+        let fitted_port = fit_aspect_rect(portrait_bounds, vec2(1080.0, 1920.0));
+        assert!((fitted_port.width() - 720.0).abs() < 1e-3);
+        assert!((fitted_port.height() - 1280.0).abs() < 1e-3);
+
+        // Zero/negative transient bounds during minimize or monitor switch never produce NaN or negative rects
+        let collapsed = Rect::from_min_max(pos2(10.0, 10.0), pos2(6.0, 8.0));
+        let safe = fit_aspect_rect(collapsed, vec2(1920.0, 1080.0));
+        assert_eq!(safe.width(), 0.0);
+        assert_eq!(safe.height(), 0.0);
+    }
+
+    #[test]
+    fn test_dwm_safe_overscan_avoids_neighbor_monitor_and_taskbar() {
+        // Primary landscape monitor on left (0,0..2560,1440), portrait iGPU monitor on right (2560,-240..3640,1680)
+        let primary = RawPixelRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let portrait_full = RawPixelRect {
+            left: 2560,
+            top: -240,
+            right: 3640,
+            bottom: 1680,
+        };
+        // Bottom taskbar takes 48px (rcWork.bottom = 1632 != full.bottom = 1680)
+        let portrait_work = RawPixelRect {
+            left: 2560,
+            top: -240,
+            right: 3640,
+            bottom: 1632,
+        };
+
+        // Maximized on portrait monitor: bottom touches taskbar (not outer edge), left touches primary monitor,
+        // so overscan chooses top outer edge (-241) without overlapping primary monitor or taskbar!
+        let (mx, my, mw, mh) =
+            compute_dwm_safe_overscan_rect(portrait_work, portrait_full, &[primary]);
+        assert_eq!((mx, my, mw, mh), (2560, -241, 1080, 1873));
+
+        // Fullscreen on portrait monitor: bottom outer edge is free, so overscan extends bottom by +1px (1921px tall)
+        // and never bleeds onto the left primary monitor!
+        let (fx, fy, fw, fh) =
+            compute_dwm_safe_overscan_rect(portrait_full, portrait_full, &[primary]);
+        assert_eq!((fx, fy, fw, fh), (2560, -240, 1080, 1921));
+    }
 }
