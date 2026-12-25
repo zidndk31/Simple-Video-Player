@@ -212,5 +212,5 @@
 - 탐색(`←`/`→`, `<<`/`>>`, 타임라인 클릭/드래그), 배속(`0.3x`~`4.0x`), 반복 재생(`Loop`), 단일 인스턴스 재실행 포커스 및 파일 전달
 
 ### 8.3 GitHub Actions 릴리스 워크플로 주의사항 (필수)
-- [.github/workflows/release.yml](.github/workflows/release.yml)은 `v*` 태그 푸시(또는 `workflow_dispatch`) 시 `windows-latest`(x64 `.exe`)와 `macos-latest`(Apple Silicon `arm64` `.app` zip) / `macos-15-intel`(Intel `x64` `.app` zip)에서 각각 `cargo test` → `cargo build --release`를 수행하고, 태그 푸시인 경우 통합 `release` 잡에서 세 아티팩트를 GitHub Release에 한 번에 첨부한다.
+- [.github/workflows/release.yml](.github/workflows/release.yml)은 `v*` 태그 푸시(또는 `workflow_dispatch`) 시 `windows-latest`(x64 `.exe`)와 `macos-latest`(Apple Silicon `arm64` `.app` zip)에서 각각 `cargo test` → `cargo build --release`를 수행하고, 태그 푸시인 경우 통합 `release` 잡에서 두 아티팩트를 GitHub Release에 첨부한다. (macOS Intel x64는 빌드하지 않는다.)
 - **SHA-256 Git 저장소 주의**: 이 저장소는 SHA-256 객체 포맷(`git rev-parse --show-object-format` = `sha256`)을 사용하므로 `actions/checkout@v4`가 실패한다. 워크플로의 모든 빌드 잡에 있는 네이티브 `git clone --depth 1 --branch "${{ github.ref_name }}" ...` 단계를 **절대 `actions/checkout`으로 변경하지 않는다.**

@@ -38,16 +38,8 @@ jobs:
           path: target/release/simple-video-player.exe
 
   build-macos:
-    name: Build macOS (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            os: macos-latest
-          - arch: x64
-            os: macos-15-intel
-    runs-on: ${{ matrix.os }}
+    name: Build macOS (arm64)
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -69,7 +61,6 @@ jobs:
       - name: Package macOS .app bundle
         shell: bash
         env:
-          ARCH: ${{ matrix.arch }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -126,13 +117,13 @@ jobs:
           EOF
 
           codesign --force --deep --sign - "${APP_DIR}"
-          ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "dist/simple-video-player-macos-${ARCH}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "dist/simple-video-player-macos-arm64.zip"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: simple-video-player-macos-${{ matrix.arch }}
-          path: dist/simple-video-player-macos-${{ matrix.arch }}.zip
+          name: simple-video-player-macos-arm64
+          path: dist/simple-video-player-macos-arm64.zip
 
   release:
     name: Create GitHub Release
@@ -153,9 +144,8 @@ jobs:
           files: |
             release-assets/simple-video-player.exe
             release-assets/simple-video-player-macos-arm64.zip
-            release-assets/simple-video-player-macos-x64.zip
           body: |
-            Rust + egui dark-mode mint-accent video player (Windows x64 / macOS Apple Silicon & Intel).
+            Rust + egui dark-mode mint-accent video player (Windows x64 / macOS Apple Silicon).
 
             ### 실행 전 준비 (Windows / macOS 공통)
             FFmpeg가 없는 경우 앱 실행 후 화면의 **`Download FFmpeg`** 버튼을 클릭하면 자동으로 설치됩니다. (별도 패키지 매니저 불필요)
