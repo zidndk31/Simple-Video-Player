@@ -22,10 +22,13 @@ impl VideoPlayerApp {
         let controls_enabled = self.engine.is_some();
         let is_looping = self.engine.as_ref().is_some_and(|e| e.is_looping());
         let is_hw_accel = self.engine.as_ref().is_some_and(|e| e.is_hw_accel());
+        let is_fsr_enabled = self.is_fsr_enabled();
+        let fsr_status = self.fsr_status();
         let is_maximized = self.effective_is_maximized(ctx);
 
         let mut action_toggle_loop = false;
         let mut action_toggle_hw = false;
+        let mut action_toggle_fsr = false;
         let mut action_toggle_info = false;
         let mut action_open = false;
         let mut action_minimize = false;
@@ -160,6 +163,29 @@ impl VideoPlayerApp {
                                 action_toggle_info = true;
                             }
 
+                            let fsr_resp =
+                                draw_toggle_pill(ui, "FSR", is_fsr_enabled, controls_enabled);
+                            let fsr_tip = match fsr_status {
+                                crate::playback::FsrStatus::Off => {
+                                    "FSR 1.0 Upscaling: Off (Bilinear)"
+                                }
+                                crate::playback::FsrStatus::Ready => {
+                                    "FSR 1.0 Upscaling: On (EASU + RCAS)"
+                                }
+                                crate::playback::FsrStatus::EasuAndRcas => {
+                                    "FSR 1.0 Upscaling: On (EASU + RCAS active)"
+                                }
+                                crate::playback::FsrStatus::RcasOnly => {
+                                    "FSR 1.0 Upscaling: On (RCAS sharpening; native/downscale)"
+                                }
+                                crate::playback::FsrStatus::Failed => {
+                                    "FSR 1.0 Upscaling: Unavailable (using Bilinear)"
+                                }
+                            };
+                            if fsr_resp.on_hover_text(fsr_tip).clicked() {
+                                action_toggle_fsr = true;
+                            }
+
                             let hw_resp =
                                 draw_toggle_pill(ui, "HW", is_hw_accel, controls_enabled);
                             let hw_resp = hw_resp.on_hover_ui(|ui| {
@@ -263,6 +289,9 @@ impl VideoPlayerApp {
         }
         if action_toggle_info {
             self.show_info = !self.show_info;
+        }
+        if action_toggle_fsr {
+            self.toggle_fsr(ctx);
         }
         let mut toast_msg: Option<String> = None;
         if let Some(engine) = self.engine.as_mut() {

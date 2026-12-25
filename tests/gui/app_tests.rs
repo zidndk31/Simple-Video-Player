@@ -440,4 +440,31 @@ fn test_ffmpeg_missing_and_auto_install_ui_lifecycle() {
     assert!(app.ffmpeg_installer.is_none());
     assert!(app.engine.is_some());
     assert!(app.error_message.is_none());
+
+    // 5. FSR 1.0 toggle updates renderer state, emits toast, and renders cleanly across window sizes.
+    assert!(!app.is_fsr_enabled());
+    assert_eq!(app.fsr_status(), FsrStatus::Off);
+
+    app.toggle_fsr(&ctx);
+    assert!(app.is_fsr_enabled());
+    assert_eq!(app.fsr_status(), FsrStatus::Ready);
+    assert!(app
+        .toast_text
+        .as_ref()
+        .is_some_and(|(msg, _)| msg.contains("FSR 1.0: On")));
+
+    app.show_info = true;
+    for size in [vec2(1120.0, 700.0), vec2(360.0, 360.0)] {
+        let _ = ctx.run(make_raw_input(size, Vec::new()), |c| {
+            app.run_ui_frame(c);
+        });
+    }
+
+    app.toggle_fsr(&ctx);
+    assert!(!app.is_fsr_enabled());
+    assert_eq!(app.fsr_status(), FsrStatus::Off);
+    assert!(app
+        .toast_text
+        .as_ref()
+        .is_some_and(|(msg, _)| msg.contains("FSR 1.0: Off")));
 }

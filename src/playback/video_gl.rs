@@ -1,4 +1,8 @@
 use super::clock::{release_frame_buffer, FramePool, VideoFrame};
+use super::fsr::{
+    bind_fs_quad_attribs, link_program, rotated_dimensions, FsrPipeline, FsrStatus,
+};
+use super::gl_shaders::{FRAG_SHADER, VERT_SHADER};
 use crate::ffmpeg::MediaInfo;
 use eframe::egui;
 use eframe::egui_glow;
@@ -114,10 +118,15 @@ struct GlResources {
     uploaded_rot_quarters: Option<u8>,
 }
 
-/// GPU-accelerated planar `yuv420p` video renderer backed by three single-channel OpenGL textures.
+/// GPU-accelerated planar `yuv420p` video renderer backed by three single-channel OpenGL textures,
+/// with optional AMD FidelityFX FSR 1.0 (EASU + RCAS) multipass upscaling.
 pub struct YuvGlRenderer {
     gl_res: Option<GlResources>,
     init_failed: bool,
+    fsr_pipeline: Option<FsrPipeline>,
+    fsr_init_failed: bool,
+    fsr_enabled: bool,
+    fsr_status: FsrStatus,
     pending_frame: Option<(VideoFrame, Option<FramePool>)>,
     has_uploaded_frame: bool,
     frame_size: [u32; 2],
@@ -130,6 +139,10 @@ impl YuvGlRenderer {
         let mut renderer = Self {
             gl_res: None,
             init_failed: false,
+            fsr_pipeline: None,
+            fsr_init_failed: false,
+            fsr_enabled: false,
+            fsr_status: FsrStatus::Off,
             pending_frame: None,
             has_uploaded_frame: false,
             frame_size: [0, 0],
@@ -162,11 +175,46 @@ impl YuvGlRenderer {
         self.frame_size = [cw, ch];
         self.color_params = YuvColorParams::from_media(info);
         self.rotation_quarters = info.rotation_quarters % 4;
+        if let Some(fsr) = self.fsr_pipeline.as_mut() {
+            fsr.mark_dirty();
+        }
+        if self.fsr_enabled && !self.fsr_init_failed {
+            self.fsr_status = FsrStatus::Ready;
+        }
     }
 
     /// Update the total clockwise 90-degree rotation quarters (`0..=3`).
     pub fn set_rotation_quarters(&mut self, quarters: u8) {
-        self.rotation_quarters = quarters % 4;
+        let next = quarters % 4;
+        if self.rotation_quarters != next {
+            self.rotation_quarters = next;
+            if let Some(fsr) = self.fsr_pipeline.as_mut() {
+                fsr.mark_dirty();
+            }
+        }
+    }
+
+    /// Toggle AMD FidelityFX FSR 1.0 (EASU + RCAS) upscaling.
+    pub fn set_fsr_enabled(&mut self, enabled: bool) {
+        self.fsr_enabled = enabled;
+        self.fsr_status = if !enabled {
+            FsrStatus::Off
+        } else if self.fsr_init_failed {
+            FsrStatus::Failed
+        } else {
+            FsrStatus::Ready
+        };
+        if let Some(fsr) = self.fsr_pipeline.as_mut() {
+            fsr.mark_dirty();
+        }
+    }
+
+    pub fn is_fsr_enabled(&self) -> bool {
+        self.fsr_enabled
+    }
+
+    pub fn fsr_status(&self) -> FsrStatus {
+        self.fsr_status
     }
 
     /// Queue the newest decoded YUV frame for GPU upload on the next render pass.
@@ -194,6 +242,9 @@ impl YuvGlRenderer {
                     upload_yuv_planes(gl, res, &frame);
                 }
                 self.has_uploaded_frame = true;
+                if let Some(fsr) = self.fsr_pipeline.as_mut() {
+                    fsr.mark_dirty();
+                }
             }
             if let Some(pool) = pool {
                 release_frame_buffer(&pool, frame.data);
@@ -214,64 +265,75 @@ impl YuvGlRenderer {
             return;
         }
 
-        let Some(res) = self.gl_res.as_mut() else {
-            return;
-        };
-
         let rot_q = self.rotation_quarters % 4;
+        let color_params = self.color_params;
+
+        let mut rendered_with_fsr = false;
+        if self.fsr_enabled && !self.fsr_init_failed {
+            if self.fsr_pipeline.is_none() {
+                match unsafe { FsrPipeline::new(gl) } {
+                    Ok(pipe) => self.fsr_pipeline = Some(pipe),
+                    Err(_) => {
+                        self.fsr_init_failed = true;
+                        self.fsr_status = FsrStatus::Failed;
+                    }
+                }
+            }
+            if let (Some(fsr), Some(res)) = (self.fsr_pipeline.as_mut(), self.gl_res.as_mut()) {
+                let src_size =
+                    rotated_dimensions(res.allocated_size[0], res.allocated_size[1], rot_q);
+                let vp = [
+                    viewport_px.left_px,
+                    viewport_px.from_bottom_px,
+                    viewport_px.width_px,
+                    viewport_px.height_px,
+                ];
+                let clip = [
+                    clip_px.left_px,
+                    clip_px.from_bottom_px,
+                    clip_px.width_px,
+                    clip_px.height_px,
+                ];
+                match unsafe {
+                    fsr.render(gl, src_size, vp, clip, |gl| {
+                        draw_yuv_quad(gl, res, rot_q, color_params);
+                    })
+                } {
+                    Ok(status) => {
+                        self.fsr_status = status;
+                        rendered_with_fsr = true;
+                    }
+                    Err(_) => {
+                        self.fsr_init_failed = true;
+                        self.fsr_status = FsrStatus::Failed;
+                    }
+                }
+            }
+        }
 
         unsafe {
-            gl.viewport(
-                viewport_px.left_px,
-                viewport_px.from_bottom_px,
-                viewport_px.width_px,
-                viewport_px.height_px,
-            );
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(
-                clip_px.left_px,
-                clip_px.from_bottom_px,
-                clip_px.width_px,
-                clip_px.height_px,
-            );
+            if !rendered_with_fsr {
+                let Some(res) = self.gl_res.as_mut() else {
+                    return;
+                };
+                gl.viewport(
+                    viewport_px.left_px,
+                    viewport_px.from_bottom_px,
+                    viewport_px.width_px,
+                    viewport_px.height_px,
+                );
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(
+                    clip_px.left_px,
+                    clip_px.from_bottom_px,
+                    clip_px.width_px,
+                    clip_px.height_px,
+                );
+                gl.disable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::CULL_FACE);
 
-            gl.disable(glow::BLEND);
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::CULL_FACE);
-
-            gl.use_program(Some(res.program));
-
-            if res.uploaded_rot_quarters != Some(rot_q) {
-                let [c, s] = rotation_quarters_cos_sin(rot_q);
-                gl.uniform_2_f32(res.u_rot_cs.as_ref(), c, s);
-                res.uploaded_rot_quarters = Some(rot_q);
-            }
-
-            if res.uploaded_color != Some(self.color_params) {
-                let s = self.color_params.yuv_scale;
-                gl.uniform_4_f32(res.u_yuv_scale.as_ref(), s[0], s[1], s[2], s[3]);
-                let c = self.color_params.chroma_coeffs;
-                gl.uniform_4_f32(res.u_chroma_coeffs.as_ref(), c[0], c[1], c[2], c[3]);
-                res.uploaded_color = Some(self.color_params);
-            }
-
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_y));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_u));
-            gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_v));
-
-            if let Some(vao) = res.vao {
-                gl.bind_vertex_array(Some(vao));
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                gl.bind_vertex_array(None);
-            } else {
-                bind_quad_attribs(gl, res.vbo, res.a_pos, res.a_uv);
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                gl.disable_vertex_attrib_array(res.a_pos);
-                gl.disable_vertex_attrib_array(res.a_uv);
-                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                draw_yuv_quad(gl, res, rot_q, color_params);
             }
 
             // Restore GL state expected by subsequent `egui_glow` primitives (overlays, toasts, borders).
@@ -286,6 +348,11 @@ impl YuvGlRenderer {
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
+        if let Some(fsr) = self.fsr_pipeline.take() {
+            unsafe {
+                fsr.destroy(gl);
+            }
+        }
         if let Some(res) = self.gl_res.take() {
             unsafe {
                 gl.delete_texture(res.tex_y);
@@ -336,6 +403,50 @@ pub fn build_paint_callback(
     }
 }
 
+unsafe fn draw_yuv_quad(
+    gl: &glow::Context,
+    res: &mut GlResources,
+    rot_q: u8,
+    color_params: YuvColorParams,
+) {
+    unsafe {
+        gl.use_program(Some(res.program));
+
+        if res.uploaded_rot_quarters != Some(rot_q) {
+            let [c, s] = rotation_quarters_cos_sin(rot_q);
+            gl.uniform_2_f32(res.u_rot_cs.as_ref(), c, s);
+            res.uploaded_rot_quarters = Some(rot_q);
+        }
+
+        if res.uploaded_color != Some(color_params) {
+            let s = color_params.yuv_scale;
+            gl.uniform_4_f32(res.u_yuv_scale.as_ref(), s[0], s[1], s[2], s[3]);
+            let c = color_params.chroma_coeffs;
+            gl.uniform_4_f32(res.u_chroma_coeffs.as_ref(), c[0], c[1], c[2], c[3]);
+            res.uploaded_color = Some(color_params);
+        }
+
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_y));
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_u));
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_v));
+
+        if let Some(vao) = res.vao {
+            gl.bind_vertex_array(Some(vao));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.bind_vertex_array(None);
+        } else {
+            bind_fs_quad_attribs(gl, res.vbo, res.a_pos, res.a_uv);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.disable_vertex_attrib_array(res.a_pos);
+            gl.disable_vertex_attrib_array(res.a_uv);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+    }
+}
+
 unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
     let shader_version = egui_glow::ShaderVersion::get(gl);
     let version_decl = shader_version.version_declaration();
@@ -351,22 +462,7 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
     );
 
     unsafe {
-        let vert = compile_shader(gl, glow::VERTEX_SHADER, &vert_src)?;
-        let frag = compile_shader(gl, glow::FRAGMENT_SHADER, &frag_src)?;
-        let program = gl.create_program()?;
-        gl.attach_shader(program, vert);
-        gl.attach_shader(program, frag);
-        gl.link_program(program);
-        let linked = gl.get_program_link_status(program);
-        gl.detach_shader(program, vert);
-        gl.detach_shader(program, frag);
-        gl.delete_shader(vert);
-        gl.delete_shader(frag);
-        if !linked {
-            let log = gl.get_program_info_log(program);
-            gl.delete_program(program);
-            return Err(log);
-        }
+        let program = link_program(gl, &vert_src, &frag_src)?;
 
         let a_pos = gl
             .get_attrib_location(program, "a_pos")
@@ -395,7 +491,7 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
         let vao = gl.create_vertex_array().ok();
         if let Some(vao_id) = vao {
             gl.bind_vertex_array(Some(vao_id));
-            bind_quad_attribs(gl, vbo, a_pos, a_uv);
+            bind_fs_quad_attribs(gl, vbo, a_pos, a_uv);
             gl.bind_vertex_array(None);
         }
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
@@ -436,37 +532,6 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
             uploaded_color: None,
             uploaded_rot_quarters: Some(0),
         })
-    }
-}
-
-unsafe fn bind_quad_attribs(gl: &glow::Context, vbo: glow::Buffer, a_pos: u32, a_uv: u32) {
-    let stride = (4 * std::mem::size_of::<f32>()) as i32;
-    let uv_offset = (2 * std::mem::size_of::<f32>()) as i32;
-    unsafe {
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-        gl.enable_vertex_attrib_array(a_pos);
-        gl.vertex_attrib_pointer_f32(a_pos, 2, glow::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(a_uv);
-        gl.vertex_attrib_pointer_f32(a_uv, 2, glow::FLOAT, false, stride, uv_offset);
-    }
-}
-
-unsafe fn compile_shader(
-    gl: &glow::Context,
-    shader_type: u32,
-    source: &str,
-) -> Result<glow::Shader, String> {
-    unsafe {
-        let shader = gl.create_shader(shader_type)?;
-        gl.shader_source(shader, source);
-        gl.compile_shader(shader);
-        if gl.get_shader_compile_status(shader) {
-            Ok(shader)
-        } else {
-            let log = gl.get_shader_info_log(shader);
-            gl.delete_shader(shader);
-            Err(log)
-        }
     }
 }
 
@@ -598,70 +663,6 @@ unsafe fn upload_single_plane(
         }
     }
 }
-
-const VERT_SHADER: &str = r#"
-uniform vec2 u_rot_cs;
-
-#if NEW_SHADER_INTERFACE
-    in vec2 a_pos;
-    in vec2 a_uv;
-    out vec2 v_uv;
-#else
-    attribute vec2 a_pos;
-    attribute vec2 a_uv;
-    varying vec2 v_uv;
-#endif
-
-void main() {
-    vec2 d = a_uv - vec2(0.5, 0.5);
-    v_uv = vec2(
-        0.5 + u_rot_cs.x * d.x + u_rot_cs.y * d.y,
-        0.5 - u_rot_cs.y * d.x + u_rot_cs.x * d.y
-    );
-    gl_Position = vec4(a_pos, 0.0, 1.0);
-}
-"#;
-
-const FRAG_SHADER: &str = r#"
-#ifdef GL_ES
-    precision mediump float;
-#endif
-
-uniform sampler2D u_tex_y;
-uniform sampler2D u_tex_u;
-uniform sampler2D u_tex_v;
-uniform vec4 u_yuv_scale;
-uniform vec4 u_chroma_coeffs;
-
-#if NEW_SHADER_INTERFACE
-    in vec2 v_uv;
-    out vec4 f_color;
-    #define SAMPLE2D texture
-    #define OUT_COLOR f_color
-#else
-    varying vec2 v_uv;
-    #define SAMPLE2D texture2D
-    #define OUT_COLOR gl_FragColor
-#endif
-
-void main() {
-    float y_raw = SAMPLE2D(u_tex_y, v_uv).r;
-    float u_raw = SAMPLE2D(u_tex_u, v_uv).r;
-    float v_raw = SAMPLE2D(u_tex_v, v_uv).r;
-
-    float y = (y_raw - u_yuv_scale.x) * u_yuv_scale.y;
-    float u = (u_raw - u_yuv_scale.z) * u_yuv_scale.w;
-    float v = (v_raw - u_yuv_scale.z) * u_yuv_scale.w;
-
-    vec3 rgb = vec3(
-        y + u_chroma_coeffs.x * v,
-        y + u_chroma_coeffs.y * u + u_chroma_coeffs.z * v,
-        y + u_chroma_coeffs.w * u
-    );
-
-    OUT_COLOR = vec4(clamp(rgb, 0.0, 1.0), 1.0);
-}
-"#;
 
 #[cfg(test)]
 #[path = "../../tests/playback/video_gl_tests.rs"]

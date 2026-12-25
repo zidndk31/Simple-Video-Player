@@ -3,12 +3,15 @@
 mod clock;
 mod decoder;
 mod engine;
+mod fsr;
+mod gl_shaders;
 mod seek;
 mod video_gl;
 
 #[cfg(test)]
 pub use clock::yuv420p_frame_len;
 pub use engine::PlayerEngine;
+pub use fsr::FsrStatus;
 pub use video_gl::{build_paint_callback, YuvGlRenderer};
 
 #[cfg(test)]

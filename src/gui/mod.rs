@@ -17,7 +17,7 @@ use crate::platform::window::handle_window_resize_edges;
 use crate::platform::window::{
     win32_apply_window_rect, win32_get_window_rect, win32_monitor_bounds, WinSavedFloatingRect,
 };
-use crate::playback::{PlayerEngine, YuvGlRenderer};
+use crate::playback::{FsrStatus, PlayerEngine, YuvGlRenderer};
 use eframe::egui::{self, vec2, CornerRadius, Stroke, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -291,6 +291,32 @@ impl VideoPlayerApp {
         self.sync_renderer_rotation();
         let deg = (self.user_rotation_quarters as u16) * 90;
         self.show_toast(format!("Rotation {deg}°"));
+    }
+
+    pub(super) fn is_fsr_enabled(&self) -> bool {
+        self.yuv_renderer
+            .lock()
+            .is_ok_and(|r| r.is_fsr_enabled())
+    }
+
+    pub(super) fn fsr_status(&self) -> FsrStatus {
+        self.yuv_renderer
+            .lock()
+            .map(|r| r.fsr_status())
+            .unwrap_or(FsrStatus::Off)
+    }
+
+    pub(super) fn toggle_fsr(&mut self, ctx: &egui::Context) {
+        let next = !self.is_fsr_enabled();
+        if let Ok(mut renderer) = self.yuv_renderer.lock() {
+            renderer.set_fsr_enabled(next);
+        }
+        self.show_toast(if next {
+            "FSR 1.0: On (EASU + RCAS)"
+        } else {
+            "FSR 1.0: Off"
+        });
+        ctx.request_repaint();
     }
 
     pub(super) fn effective_is_maximized(&self, ctx: &egui::Context) -> bool {

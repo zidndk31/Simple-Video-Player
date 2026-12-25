@@ -214,6 +214,22 @@ fn test_yuv_gl_renderer_recycles_replaced_pending_frames_and_resets_for_media() 
 
         r.set_rotation_quarters(7);
         assert_eq!(r.rotation_quarters, 3);
+
+        // FSR 1.0 toggle state defaults to Off and preserves enabled preference across media resets.
+        assert!(!r.is_fsr_enabled());
+        assert_eq!(r.fsr_status(), FsrStatus::Off);
+
+        r.set_fsr_enabled(true);
+        assert!(r.is_fsr_enabled());
+        assert_eq!(r.fsr_status(), FsrStatus::Ready);
+
+        r.reset_for_media(&next_media);
+        assert!(r.is_fsr_enabled());
+        assert_eq!(r.fsr_status(), FsrStatus::Ready);
+
+        r.set_fsr_enabled(false);
+        assert!(!r.is_fsr_enabled());
+        assert_eq!(r.fsr_status(), FsrStatus::Off);
     }
 
     // Shader uniform names must stay synchronized with init_gl_resources lookups.

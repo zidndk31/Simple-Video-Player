@@ -18,6 +18,7 @@ impl VideoPlayerApp {
         let hw_accel = self.engine.as_ref().is_some_and(|e| e.is_hw_accel());
         let hw_backend = self.engine.as_ref().and_then(|e| e.hw_backend());
         let hw_error = self.engine.as_ref().and_then(|e| e.hw_error());
+        let fsr_status = self.fsr_status();
         let disp_size = self.display_video_size();
 
         egui::SidePanel::right("info_panel")
@@ -88,6 +89,7 @@ impl VideoPlayerApp {
                                 "Software (CPU)".to_string()
                             };
                             info_row(ui, "Decoder", &decode_mode);
+                            info_row(ui, "Upscaler", fsr_status.info_label());
                             if let Some(err) = &hw_error {
                                 ui.add_space(4.0);
                                 ui.add(
