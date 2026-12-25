@@ -1,5 +1,5 @@
+use super::clock::{release_frame_buffer, FramePool, VideoFrame};
 use crate::ffmpeg::MediaInfo;
-use crate::player::{FramePool, VideoFrame};
 use eframe::egui;
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
@@ -84,20 +84,6 @@ impl YuvColorParams {
         }
     }
 
-    #[cfg(test)]
-    fn eval_rgb(&self, y_byte: u8, u_byte: u8, v_byte: u8) -> [f32; 3] {
-        let y_raw = y_byte as f32 / 255.0;
-        let u_raw = u_byte as f32 / 255.0;
-        let v_raw = v_byte as f32 / 255.0;
-        let y = (y_raw - self.yuv_scale[0]) * self.yuv_scale[1];
-        let u = (u_raw - self.yuv_scale[2]) * self.yuv_scale[3];
-        let v = (v_raw - self.yuv_scale[2]) * self.yuv_scale[3];
-        [
-            (y + self.chroma_coeffs[0] * v).clamp(0.0, 1.0),
-            (y + self.chroma_coeffs[1] * u + self.chroma_coeffs[2] * v).clamp(0.0, 1.0),
-            (y + self.chroma_coeffs[3] * u).clamp(0.0, 1.0),
-        ]
-    }
 }
 
 /// Convert clockwise 90-degree rotation quarters (`0..=3`) into `(cos, sin)` for UV rotation.
@@ -108,15 +94,6 @@ pub fn rotation_quarters_cos_sin(quarters: u8) -> [f32; 2] {
         2 => [-1.0, 0.0],
         _ => [0.0, -1.0],
     }
-}
-
-/// Rotate screen UV `(u, v)` around `(0.5, 0.5)` to sample a raw coded frame rotated clockwise by `quarters * 90°`.
-#[cfg(test)]
-fn rotate_uv_clockwise(uv: [f32; 2], quarters: u8) -> [f32; 2] {
-    let [c, s] = rotation_quarters_cos_sin(quarters);
-    let dx = uv[0] - 0.5;
-    let dy = uv[1] - 0.5;
-    [0.5 + c * dx + s * dy, 0.5 - s * dx + c * dy]
 }
 
 struct GlResources {
@@ -168,7 +145,7 @@ impl YuvGlRenderer {
     /// Reset displayed frame state when opening a new media file and update its YCbCr color matrix.
     pub fn reset_for_media(&mut self, info: &MediaInfo) {
         if let Some((old, Some(pool))) = self.pending_frame.take() {
-            crate::player::release_frame_buffer(&pool, old.data);
+            release_frame_buffer(&pool, old.data);
         }
         self.pending_frame = None;
         self.has_uploaded_frame = false;
@@ -197,7 +174,7 @@ impl YuvGlRenderer {
     pub fn queue_frame(&mut self, frame: VideoFrame, pool: FramePool) {
         self.frame_size = [frame.width, frame.height];
         if let Some((old, Some(old_pool))) = self.pending_frame.replace((frame, Some(pool))) {
-            crate::player::release_frame_buffer(&old_pool, old.data);
+            release_frame_buffer(&old_pool, old.data);
         }
     }
 
@@ -219,7 +196,7 @@ impl YuvGlRenderer {
                 self.has_uploaded_frame = true;
             }
             if let Some(pool) = pool {
-                crate::player::release_frame_buffer(&pool, frame.data);
+                release_frame_buffer(&pool, frame.data);
             }
         }
 
@@ -687,88 +664,5 @@ void main() {
 "#;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    fn sample_media(w: u32, h: u32, space: Option<&str>, range: Option<&str>) -> MediaInfo {
-        MediaInfo {
-            path: PathBuf::new(),
-            file_name: "sample.mp4".into(),
-            container: "MP4".into(),
-            file_size: 0,
-            duration: 10.0,
-            bit_rate: None,
-            width: w,
-            height: h,
-            coded_width: w,
-            coded_height: h,
-            rotation_quarters: 0,
-            fps: 30.0,
-            video_codec: "H264".into(),
-            video_profile: None,
-            pix_fmt: Some("yuv420p".into()),
-            color_space: space.map(str::to_string),
-            color_range: range.map(str::to_string),
-            video_bitrate: None,
-            has_audio: false,
-            audio_codec: None,
-            sample_rate: None,
-            channels: None,
-            audio_bitrate: None,
-            keyframes: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn test_bt709_limited_reference_levels() {
-        let p = YuvColorParams::from_media(&sample_media(3840, 2160, None, Some("tv")));
-        let black = p.eval_rgb(16, 128, 128);
-        assert!(black.iter().all(|&c| c.abs() < 1e-5));
-
-        let white = p.eval_rgb(235, 128, 128);
-        assert!(white.iter().all(|&c| (c - 1.0).abs() < 1e-5));
-
-        let gray = p.eval_rgb(126, 128, 128);
-        assert!((gray[0] - gray[1]).abs() < 1e-5 && (gray[1] - gray[2]).abs() < 1e-5);
-    }
-
-    #[test]
-    fn test_full_range_and_bt2020_detection() {
-        let full = YuvColorParams::from_media(&sample_media(1920, 1080, Some("bt709"), Some("pc")));
-        let black = full.eval_rgb(0, 128, 128);
-        let white = full.eval_rgb(255, 128, 128);
-        assert!(black.iter().all(|&c| c.abs() < 1e-5));
-        assert!(white.iter().all(|&c| (c - 1.0).abs() < 1e-5));
-
-        let uhd = YuvColorParams::from_media(&sample_media(
-            3840,
-            2160,
-            Some("bt2020nc"),
-            Some("tv"),
-        ));
-        assert_ne!(uhd.chroma_coeffs, full.chroma_coeffs);
-    }
-
-    #[test]
-    fn test_uv_clockwise_rotation_matches_ffmpeg_display_matrix() {
-        // 90° CW (`quarters = 1`): top-left of screen (0,0) samples bottom-left of coded frame (0,1);
-        // top-right of screen (1,0) samples top-left of coded frame (0,0).
-        let tl_90 = rotate_uv_clockwise([0.0, 0.0], 1);
-        let tr_90 = rotate_uv_clockwise([1.0, 0.0], 1);
-        let bl_90 = rotate_uv_clockwise([0.0, 1.0], 1);
-        let br_90 = rotate_uv_clockwise([1.0, 1.0], 1);
-        assert!((tl_90[0] - 0.0).abs() < 1e-6 && (tl_90[1] - 1.0).abs() < 1e-6);
-        assert!((tr_90[0] - 0.0).abs() < 1e-6 && (tr_90[1] - 0.0).abs() < 1e-6);
-        assert!((bl_90[0] - 1.0).abs() < 1e-6 && (bl_90[1] - 1.0).abs() < 1e-6);
-        assert!((br_90[0] - 1.0).abs() < 1e-6 && (br_90[1] - 0.0).abs() < 1e-6);
-
-        // 270° CW / 90° CCW (`quarters = 3`): top-left of screen (0,0) samples top-right of coded frame (1,0).
-        let tl_270 = rotate_uv_clockwise([0.0, 0.0], 3);
-        assert!((tl_270[0] - 1.0).abs() < 1e-6 && (tl_270[1] - 0.0).abs() < 1e-6);
-
-        // 180° (`quarters = 2`): top-left of screen (0,0) samples bottom-right of coded frame (1,1).
-        let tl_180 = rotate_uv_clockwise([0.0, 0.0], 2);
-        assert!((tl_180[0] - 1.0).abs() < 1e-6 && (tl_180[1] - 1.0).abs() < 1e-6);
-    }
-}
+#[path = "../../tests/playback/video_gl_tests.rs"]
+mod tests;

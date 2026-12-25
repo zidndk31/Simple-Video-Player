@@ -235,3 +235,7 @@ fn draw_arc(
         prev = next;
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/gui/icons_tests.rs"]
+mod tests;

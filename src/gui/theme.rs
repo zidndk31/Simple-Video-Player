@@ -108,3 +108,7 @@ pub fn apply_dark_mint_theme(ctx: &egui::Context) {
 
     ctx.set_style(style);
 }
+
+#[cfg(test)]
+#[path = "../../tests/gui/theme_tests.rs"]
+mod tests;

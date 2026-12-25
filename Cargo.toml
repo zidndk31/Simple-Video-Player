@@ -5,6 +5,7 @@ edition = "2021"
 description = "A lightweight dark-mode MP4 video player with mint accents built in Rust and egui"
 license = "MIT"
 repository = "https://github.com/zidndk31/Simple-Video-Player"
+autotests = false    # Module test suites live in tests/*_tests.rs (mounted via #[cfg(test)] #[path])
 
 [dependencies]
 eframe = "0.31"

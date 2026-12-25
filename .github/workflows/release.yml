@@ -1,4 +1,4 @@
-name: Release Windows Exe
+name: Release Windows & macOS
 
 on:
   push:
@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build-windows:
+    name: Build Windows (x64)
     runs-on: windows-latest
 
     steps:
@@ -36,17 +37,134 @@ jobs:
           name: simple-video-player-windows-x64
           path: target/release/simple-video-player.exe
 
-      - name: Create GitHub Release and attach exe
-        if: startsWith(github.ref, 'refs/tags/')
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-latest
+          - arch: x64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" .
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package macOS .app bundle
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          APP_DIR="dist/Simple Video Player.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp target/release/simple-video-player "${APP_DIR}/Contents/MacOS/simple-video-player"
+          chmod +x "${APP_DIR}/Contents/MacOS/simple-video-player"
+
+          ICONSET="dist/AppIcon.iconset"
+          mkdir -p "${ICONSET}"
+          sips -z 16 16   assets/icon.png --out "${ICONSET}/icon_16x16.png" >/dev/null
+          sips -z 32 32   assets/icon.png --out "${ICONSET}/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32   assets/icon.png --out "${ICONSET}/icon_32x32.png" >/dev/null
+          sips -z 64 64   assets/icon.png --out "${ICONSET}/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128 assets/icon.png --out "${ICONSET}/icon_128x128.png" >/dev/null
+          sips -z 256 256 assets/icon.png --out "${ICONSET}/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256 assets/icon.png --out "${ICONSET}/icon_256x256.png" >/dev/null
+          iconutil -c icns "${ICONSET}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
+
+          VERSION="${REF_NAME#v}"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            VERSION="0.1.0"
+          fi
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>Simple Video Player</string>
+            <key>CFBundleExecutable</key>
+            <string>simple-video-player</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.zidndk31.simple-video-player</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Simple Video Player</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${APP_DIR}"
+          ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "dist/simple-video-player-macos-${ARCH}.zip"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-video-player-macos-${{ matrix.arch }}
+          path: dist/simple-video-player-macos-${{ matrix.arch }}.zip
+
+  release:
+    name: Create GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release and attach assets
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/simple-video-player.exe
+          files: |
+            release-assets/simple-video-player.exe
+            release-assets/simple-video-player-macos-arm64.zip
+            release-assets/simple-video-player-macos-x64.zip
           body: |
-            Rust + egui dark-mode mint-accent MP4 player (Windows x64).
+            Rust + egui dark-mode mint-accent video player (Windows x64 / macOS Apple Silicon & Intel).
 
-            ### 실행 전 준비 (Windows)
-            PowerShell에서 FFmpeg를 설치한 뒤 실행해 주세요:
-            ```powershell
-            winget install Gyan.FFmpeg
+            ### 실행 전 준비 (Windows / macOS 공통)
+            FFmpeg가 없는 경우 앱 실행 후 화면의 **`Download FFmpeg`** 버튼을 클릭하면 자동으로 설치됩니다. (별도 패키지 매니저 불필요)
+
+            ### 수동 설치 (선택)
+            - **Windows**: `winget install Gyan.FFmpeg` (또는 `ffmpeg.exe`·`ffprobe.exe`를 실행 파일 옆에 배치)
+            - **macOS**: `brew install ffmpeg`
+
+            ### macOS 최초 실행 시 보안 경고 해제
+            ```bash
+            xattr -cr "/Applications/Simple Video Player.app"
             ```
-            (또는 `ffmpeg.exe`와 `ffprobe.exe`를 실행 파일과 같은 폴더에 두셔도 됩니다.)
