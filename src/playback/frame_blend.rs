@@ -81,6 +81,16 @@ impl RenderFpsMeter {
     }
 }
 
+/// True when a render pass produced a new decoded or interpolated video frame
+/// (excluding redundant UI-only repaints from mouse movement, toasts, or timers).
+pub fn should_record_render_fps(
+    uploaded_new_frame: bool,
+    has_prev_frame: bool,
+    alpha_changed: bool,
+) -> bool {
+    uploaded_new_frame || (has_prev_frame && alpha_changed)
+}
+
 /// Maximum elapsed gap (relative to nominal frame interval) before assuming a discontinuity
 /// such as a seek, resume from pause, or severe stall and dropping the previous blend frame.
 const MAX_CONTINUOUS_GAP_MULTIPLIER: f32 = 3.0;

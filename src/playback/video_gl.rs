@@ -1,5 +1,7 @@
 use super::clock::{release_frame_buffer, FramePool, VideoFrame};
-use super::frame_blend::{FrameBlendState, InterpolationStatus, RenderFpsMeter};
+use super::frame_blend::{
+    should_record_render_fps, FrameBlendState, InterpolationStatus, RenderFpsMeter,
+};
 use super::fsr::{
     bind_fs_quad_attribs, link_program, rotated_dimensions, FsrPipeline, FsrStatus,
 };
@@ -267,6 +269,7 @@ impl YuvGlRenderer {
         }
 
         let now = Instant::now();
+        let mut uploaded_new_frame = false;
         if let Some((frame, pool)) = self.pending_frame.take() {
             let mut estimate_args: Option<([u32; 2], glow::Texture, glow::Texture)> = None;
             if let Some(res) = self.gl_res.as_mut() {
@@ -280,6 +283,7 @@ impl YuvGlRenderer {
                 }
                 unsafe { upload_yuv_planes(gl, res, &frame); }
                 self.has_uploaded_frame = true;
+                uploaded_new_frame = true;
                 if continuous {
                     let prev_y = res.planes[1 - res.curr_slot].tex_y;
                     let curr_y = res.planes[res.curr_slot].tex_y;
@@ -388,7 +392,13 @@ impl YuvGlRenderer {
             gl.enable(glow::BLEND);
         }
 
-        self.fps_meter.record_present(now);
+        if should_record_render_fps(
+            uploaded_new_frame,
+            self.frame_blend.has_prev_frame(),
+            alpha_changed,
+        ) {
+            self.fps_meter.record_present(now);
+        }
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {

@@ -119,3 +119,19 @@ fn test_interpolation_status_info_labels() {
         "OpenGL Linear (Fallback)"
     );
 }
+
+#[test]
+fn test_should_record_render_fps_filters_redundant_ui_repaints() {
+    use crate::playback::frame_blend::should_record_render_fps;
+
+    // New decoded frame uploaded (interpolation off or on) always counts.
+    assert!(should_record_render_fps(true, false, false));
+    // Redundant UI repaint (mouse move, toast, timer) with interpolation off must NOT count.
+    assert!(!should_record_render_fps(false, false, false));
+    // Alpha change without a previous frame history must NOT count.
+    assert!(!should_record_render_fps(false, false, true));
+    // New interpolated frame synthesized from previous+current frame MUST count.
+    assert!(should_record_render_fps(false, true, true));
+    // Redundant repaint at an unchanged alpha (e.g. held at 1.0) must NOT count.
+    assert!(!should_record_render_fps(false, true, false));
+}
