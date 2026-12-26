@@ -3,51 +3,37 @@ use super::theme::Palette;
 use super::widgets::{draw_icon_button, draw_mint_slider, draw_speed_stepper, draw_toggle_pill};
 use super::{VideoPlayerApp, SPEED_MAX, SPEED_MIN, SPEED_STEP};
 use crate::platform::format::format_time;
+use crate::playback::InterpolationStatus;
 use eframe::egui::{self, pos2, vec2, Align, CornerRadius, FontId, Layout, Rect, Sense, Stroke};
 use std::time::Instant;
 
 impl VideoPlayerApp {
-    pub(super) fn frame_interpolation_info_label(&self) -> &'static str {
-        if !self.frame_interpolation_enabled {
-            return "Off";
-        }
-        #[cfg(windows)]
-        {
-            "AMD AFMF 2.1 (Driver)"
-        }
-        #[cfg(not(windows))]
-        {
-            "OpenGL Linear Blend"
-        }
+    pub(super) fn frame_interpolation_status(&self) -> InterpolationStatus {
+        self.yuv_renderer
+            .lock()
+            .map(|r| r.interpolation_status())
+            .unwrap_or(InterpolationStatus::Off)
+    }
+
+    pub(super) fn render_fps(&self) -> f32 {
+        self.yuv_renderer
+            .lock()
+            .map(|r| r.render_fps())
+            .unwrap_or(0.0)
     }
 
     pub(super) fn toggle_frame_interpolation(&mut self, ctx: &egui::Context) {
         let next = !self.frame_interpolation_enabled;
         self.frame_interpolation_enabled = next;
 
-        #[cfg(windows)]
-        {
-            if let Ok(mut renderer) = self.yuv_renderer.lock() {
-                renderer.set_frame_blend_enabled(false);
-            }
-            self.show_toast(if next {
-                "프레임보간: ON (AMD AFMF 2.1)"
-            } else {
-                "프레임보간: OFF"
-            });
+        if let Ok(mut renderer) = self.yuv_renderer.lock() {
+            renderer.set_frame_blend_enabled(next);
         }
-
-        #[cfg(not(windows))]
-        {
-            if let Ok(mut renderer) = self.yuv_renderer.lock() {
-                renderer.set_frame_blend_enabled(next);
-            }
-            self.show_toast(if next {
-                "프레임보간: ON (OpenGL Linear)"
-            } else {
-                "프레임보간: OFF"
-            });
-        }
+        self.show_toast(if next {
+            "프레임보간: ON (OpenGL MEMC)"
+        } else {
+            "프레임보간: OFF"
+        });
 
         ctx.request_repaint();
     }
@@ -246,17 +232,23 @@ impl VideoPlayerApp {
                                     is_interp_enabled,
                                     controls_enabled,
                                 );
-                                #[cfg(windows)]
+                                let interp_status = self.frame_interpolation_status();
+                                let render_fps = self.render_fps();
                                 let interp_tip = if is_interp_enabled {
-                                    "프레임보간: ON (AMD AFMF 2.1 모드)\nAMD Adrenalin에서 AFMF 2.1을 켜고 전체화면으로 재생하세요."
+                                    if is_playing && render_fps > 0.5 {
+                                        format!(
+                                            "프레임보간: ON ({})\nRender FPS: {render_fps:.1} fps",
+                                            interp_status.info_label()
+                                        )
+                                    } else {
+                                        format!(
+                                            "프레임보간: ON ({})\n드라이버 등록 없이 앱 셰이더에서 직접 보간합니다.",
+                                            interp_status.info_label()
+                                        )
+                                    }
                                 } else {
-                                    "프레임보간: OFF\n켜면 AMD AFMF 2.1 친화 프레임 페이싱으로 전환합니다."
-                                };
-                                #[cfg(not(windows))]
-                                let interp_tip = if is_interp_enabled {
-                                    "프레임보간: ON (OpenGL 셰이더 Linear 블렌딩)"
-                                } else {
-                                    "프레임보간: OFF\n켜면 OpenGL 셰이더 Linear 프레임 블렌딩을 활성화합니다."
+                                    "프레임보간: OFF\n켜면 OpenGL 셰이더 Optical Flow (MEMC) 보간을 활성화합니다."
+                                        .to_string()
                                 };
                                 if interp_resp.on_hover_text(interp_tip).clicked() {
                                     action_toggle_interp = true;

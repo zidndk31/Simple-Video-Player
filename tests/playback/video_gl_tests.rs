@@ -241,7 +241,9 @@ fn test_yuv_gl_renderer_recycles_replaced_pending_frames_and_resets_for_media() 
         "u_prev_tex_y",
         "u_prev_tex_u",
         "u_prev_tex_v",
+        "u_flow_tex",
         "u_blend_alpha",
+        "u_memc_strength",
         "u_yuv_scale",
         "u_chroma_coeffs",
     ] {
@@ -311,16 +313,20 @@ fn test_linear_frame_blend_alpha_and_state_transitions() {
     assert!(!state.has_prev_frame());
     assert_eq!(state.sample_alpha(t4 + Duration::from_millis(20)).0, 1.0);
 
-    // Renderer wrapper preserves blend toggle across media resets and clears history on invalidate.
+    // Renderer wrapper preserves blend toggle across media resets and reports live status/FPS.
     let renderer_arc = YuvGlRenderer::new(None);
     let mut r = renderer_arc.lock().unwrap();
     assert!(!r.is_frame_blend_enabled());
+    assert_eq!(r.interpolation_status(), InterpolationStatus::Off);
+    assert_eq!(r.render_fps(), 0.0);
     assert!(!r.needs_continuous_repaint());
     r.set_frame_blend_enabled(true);
     r.set_playback_state(true, 24.0, 1.0);
     assert!(r.is_frame_blend_enabled());
+    assert_eq!(r.interpolation_status(), InterpolationStatus::Ready);
     assert!(!r.needs_continuous_repaint()); // No frame uploaded/queued yet
     r.invalidate_blend_history();
     assert!(r.is_frame_blend_enabled());
+    assert_eq!(r.interpolation_status(), InterpolationStatus::Ready);
 }
 

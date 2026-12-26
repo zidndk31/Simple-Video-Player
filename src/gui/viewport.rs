@@ -43,27 +43,10 @@ impl VideoPlayerApp {
             self.show_toast(msg);
         }
 
-        #[cfg(windows)]
-        {
-            let _ = needs_continuous_blend;
-            if self.frame_interpolation_enabled && is_playing && !has_pending_seek {
-                // In AMD AFMF 2.1 mode, avoid synthetic 30fps timer repaints so SwapBuffers
-                // tracks decoded video frames 1:1 (only lightly tick the timeline when windowed).
-                if !self.is_fullscreen {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
-                }
-            } else if is_playing || has_pending_seek {
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
-            }
-        }
-
-        #[cfg(not(windows))]
-        {
-            if needs_continuous_blend {
-                ctx.request_repaint();
-            } else if is_playing || has_pending_seek {
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
-            }
+        if needs_continuous_blend {
+            ctx.request_repaint();
+        } else if is_playing || has_pending_seek {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 

@@ -1,5 +1,86 @@
 use std::time::Instant;
 
+/// Live frame interpolation state reported to the GUI (tooltip & Info panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterpolationStatus {
+    Off,
+    Ready,
+    MemcActive,
+    LinearFallback,
+}
+
+impl InterpolationStatus {
+    pub fn info_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Ready => "OpenGL MEMC (Ready)",
+            Self::MemcActive => "OpenGL MEMC (Optical Flow)",
+            Self::LinearFallback => "OpenGL Linear (Fallback)",
+        }
+    }
+}
+
+/// Rolling-window meter tracking actual OpenGL video frames presented per second.
+pub struct RenderFpsMeter {
+    last_fps: f32,
+    window_start: Option<Instant>,
+    window_frames: u32,
+    last_present_at: Option<Instant>,
+}
+
+impl Default for RenderFpsMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderFpsMeter {
+    pub fn new() -> Self {
+        Self {
+            last_fps: 0.0,
+            window_start: None,
+            window_frames: 0,
+            last_present_at: None,
+        }
+    }
+
+    /// Record one completed video frame render call at timestamp `now`.
+    pub fn record_present(&mut self, now: Instant) {
+        self.last_present_at = Some(now);
+        let start = *self.window_start.get_or_insert(now);
+        self.window_frames = self.window_frames.saturating_add(1);
+        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+        if elapsed >= 0.4 {
+            let sample = self.window_frames as f32 / elapsed;
+            self.last_fps = if self.last_fps > 0.0 {
+                self.last_fps * 0.35 + sample * 0.65
+            } else {
+                sample
+            };
+            self.window_start = Some(now);
+            self.window_frames = 0;
+        } else if self.last_fps == 0.0 && self.window_frames >= 2 && elapsed >= 0.15 {
+            self.last_fps = self.window_frames as f32 / elapsed;
+        }
+    }
+
+    /// Return the most recent smoothed render FPS, or `0.0` if idle for more than 1 second.
+    pub fn current_fps(&self, now: Instant) -> f32 {
+        match self.last_present_at {
+            Some(ts) if now.saturating_duration_since(ts).as_secs_f32() <= 1.0 => self.last_fps,
+            _ => 0.0,
+        }
+    }
+
+    /// Clear accumulated counters when resetting media or pausing playback.
+    pub fn reset(&mut self) {
+        self.last_fps = 0.0;
+        self.window_start = None;
+        self.window_frames = 0;
+        self.last_present_at = None;
+    }
+}
+
 /// Maximum elapsed gap (relative to nominal frame interval) before assuming a discontinuity
 /// such as a seek, resume from pause, or severe stall and dropping the previous blend frame.
 const MAX_CONTINUOUS_GAP_MULTIPLIER: f32 = 3.0;
@@ -53,7 +134,6 @@ impl FrameBlendState {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn is_enabled(&self) -> bool {
         self.enabled
     }

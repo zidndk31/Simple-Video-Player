@@ -71,6 +71,14 @@ impl VideoPlayerApp {
                             };
                             info_row(ui, "Resolution", &format!("{shown_w} × {shown_h}"));
                             info_row(ui, "Frame Rate", &format!("{:.2} fps", info.fps));
+                            let render_fps = self.render_fps();
+                            let is_playing_now = self.engine.as_ref().is_some_and(|e| e.is_playing());
+                            let render_fps_text = if is_playing_now && render_fps > 0.5 {
+                                format!("{render_fps:.1} fps")
+                            } else {
+                                "—".to_string()
+                            };
+                            info_row(ui, "Render FPS", &render_fps_text);
                             if let Some(pix) = &info.pix_fmt {
                                 info_row(ui, "Pixel Format", pix);
                             }
@@ -90,7 +98,11 @@ impl VideoPlayerApp {
                             };
                             info_row(ui, "Decoder", &decode_mode);
                             info_row(ui, "Upscaler", fsr_status.info_label());
-                            info_row(ui, "Interpolation", self.frame_interpolation_info_label());
+                            info_row(
+                                ui,
+                                "Interpolation",
+                                self.frame_interpolation_status().info_label(),
+                            );
                             if let Some(err) = &hw_error {
                                 ui.add_space(4.0);
                                 ui.add(

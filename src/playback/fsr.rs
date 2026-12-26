@@ -169,7 +169,7 @@ impl FboTarget {
     }
 }
 
-struct FsQuad {
+pub(super) struct FsQuad {
     vao: Option<glow::VertexArray>,
     vbo: glow::Buffer,
     a_pos: u32,
@@ -178,7 +178,7 @@ struct FsQuad {
 
 impl FsQuad {
     /// Non-flipped fullscreen quad: NDC `(-1,-1) -> UV (0,0)`, NDC `(1,1) -> UV (1,1)` for FBO sampling.
-    unsafe fn new(gl: &glow::Context, a_pos: u32, a_uv: u32) -> Result<Self, String> {
+    pub(super) unsafe fn new(gl: &glow::Context, a_pos: u32, a_uv: u32) -> Result<Self, String> {
         let quad: [f32; 16] = [
             -1.0, 1.0, 0.0, 1.0, // top-left
             -1.0, -1.0, 0.0, 0.0, // bottom-left
@@ -211,7 +211,7 @@ impl FsQuad {
         }
     }
 
-    unsafe fn draw(&self, gl: &glow::Context) {
+    pub(super) unsafe fn draw(&self, gl: &glow::Context) {
         unsafe {
             if let Some(vao) = self.vao {
                 gl.bind_vertex_array(Some(vao));
@@ -227,7 +227,7 @@ impl FsQuad {
         }
     }
 
-    unsafe fn destroy(self, gl: &glow::Context) {
+    pub(super) unsafe fn destroy(self, gl: &glow::Context) {
         unsafe {
             gl.delete_buffer(self.vbo);
             if let Some(vao) = self.vao {
@@ -533,7 +533,7 @@ impl FsrPipeline {
     }
 }
 
-unsafe fn current_framebuffer(gl: &glow::Context) -> Option<glow::Framebuffer> {
+pub(super) unsafe fn current_framebuffer(gl: &glow::Context) -> Option<glow::Framebuffer> {
     let raw = unsafe { gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) };
     if raw > 0 {
         NonZeroU32::new(raw as u32).map(glow::NativeFramebuffer)
