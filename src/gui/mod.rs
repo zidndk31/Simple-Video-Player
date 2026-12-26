@@ -54,6 +54,7 @@ pub struct VideoPlayerApp {
     user_rotation_quarters: u8,
 
     show_info: bool,
+    pub(super) frame_interpolation_enabled: bool,
     is_fullscreen: bool,
     pending_enter_fullscreen: bool,
     restore_maximized_after_fullscreen: bool,
@@ -146,6 +147,7 @@ impl VideoPlayerApp {
             media_rotation_quarters: 0,
             user_rotation_quarters: 0,
             show_info: false,
+            frame_interpolation_enabled: false,
             is_fullscreen: false,
             pending_enter_fullscreen: false,
             restore_maximized_after_fullscreen: false,
@@ -573,6 +575,7 @@ impl VideoPlayerApp {
 
         let mut flash_state: Option<bool> = None;
         let mut toast_msg: Option<String> = None;
+        let mut clear_blend = false;
 
         if let Some(engine) = self.engine.as_mut() {
             if space && engine.media().is_some() {
@@ -583,11 +586,13 @@ impl VideoPlayerApp {
                 let step = if shift { -15.0 } else { -5.0 };
                 engine.seek_relative(step, ctx.clone());
                 toast_msg = Some(format!("Seek {step:+.0}s"));
+                clear_blend = true;
             }
             if right && engine.media().is_some() {
                 let step = if shift { 15.0 } else { 5.0 };
                 engine.seek_relative(step, ctx.clone());
                 toast_msg = Some(format!("Seek {step:+.0}s"));
+                clear_blend = true;
             }
             if up {
                 let v = (engine.volume() + 0.05).clamp(0.0, 1.0);
@@ -609,6 +614,9 @@ impl VideoPlayerApp {
             }
         }
 
+        if clear_blend {
+            self.invalidate_renderer_blend_history();
+        }
         if let Some(is_playing) = flash_state {
             self.center_flash = Some((is_playing, Instant::now()));
         }

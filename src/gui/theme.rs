@@ -107,6 +107,60 @@ pub fn apply_dark_mint_theme(ctx: &egui::Context) {
     style.animation_time = 0.12;
 
     ctx.set_style(style);
+    install_korean_fallback_font(ctx);
+}
+
+fn korean_font_candidates() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &[
+            r"C:\Windows\Fonts\malgun.ttf",
+            r"C:\Windows\Fonts\gulim.ttc",
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+            "/Library/Fonts/NanumGothic.ttf",
+        ]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+        ]
+    }
+}
+
+fn install_korean_fallback_font(ctx: &egui::Context) {
+    let Some(bytes) = korean_font_candidates()
+        .iter()
+        .find_map(|path| std::fs::read(path).ok())
+    else {
+        return;
+    };
+
+    let mut fonts = egui::FontDefinitions::default();
+    let name = "system_korean".to_string();
+    fonts
+        .font_data
+        .insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push(name.clone());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push(name);
+    ctx.set_fonts(fonts);
 }
 
 #[cfg(test)]

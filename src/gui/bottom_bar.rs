@@ -1,16 +1,69 @@
 use super::icons;
 use super::theme::Palette;
-use super::widgets::{draw_icon_button, draw_mint_slider, draw_speed_stepper};
+use super::widgets::{draw_icon_button, draw_mint_slider, draw_speed_stepper, draw_toggle_pill};
 use super::{VideoPlayerApp, SPEED_MAX, SPEED_MIN, SPEED_STEP};
 use crate::platform::format::format_time;
 use eframe::egui::{self, pos2, vec2, Align, CornerRadius, FontId, Layout, Rect, Sense, Stroke};
 use std::time::Instant;
 
 impl VideoPlayerApp {
+    pub(super) fn frame_interpolation_info_label(&self) -> &'static str {
+        if !self.frame_interpolation_enabled {
+            return "Off";
+        }
+        #[cfg(windows)]
+        {
+            "AMD AFMF 2.1 (Driver)"
+        }
+        #[cfg(not(windows))]
+        {
+            "OpenGL Linear Blend"
+        }
+    }
+
+    pub(super) fn toggle_frame_interpolation(&mut self, ctx: &egui::Context) {
+        let next = !self.frame_interpolation_enabled;
+        self.frame_interpolation_enabled = next;
+
+        #[cfg(windows)]
+        {
+            if let Ok(mut renderer) = self.yuv_renderer.lock() {
+                renderer.set_frame_blend_enabled(false);
+            }
+            self.show_toast(if next {
+                "프레임보간: ON (AMD AFMF 2.1)"
+            } else {
+                "프레임보간: OFF"
+            });
+        }
+
+        #[cfg(not(windows))]
+        {
+            if let Ok(mut renderer) = self.yuv_renderer.lock() {
+                renderer.set_frame_blend_enabled(next);
+            }
+            self.show_toast(if next {
+                "프레임보간: ON (OpenGL Linear)"
+            } else {
+                "프레임보간: OFF"
+            });
+        }
+
+        ctx.request_repaint();
+    }
+
+    pub(super) fn invalidate_renderer_blend_history(&self) {
+        if let Ok(mut renderer) = self.yuv_renderer.lock() {
+            renderer.invalidate_blend_history();
+        }
+    }
+
     pub(super) fn draw_bottom_controls(&mut self, ctx: &egui::Context) {
         if self.is_fullscreen || (self.engine.is_none() && self.discovering_ffmpeg.is_none()) {
             return;
         }
+        let controls_enabled = self.engine.is_some();
+        let is_interp_enabled = self.frame_interpolation_enabled;
         let (has_media, is_playing, is_muted, volume, speed, duration, current_pos) =
             if let Some(engine) = self.engine.as_ref() {
                 let pos = if self.dragging_seek {
@@ -39,6 +92,7 @@ impl VideoPlayerApp {
         let mut action_set_volume: Option<f32> = None;
         let mut action_set_speed: Option<f64> = None;
         let mut action_toggle_fullscreen = false;
+        let mut action_toggle_interp = false;
 
         let pos_sec = current_pos.max(0.0) as u64;
         if pos_sec != self.cached_pos_secs {
@@ -149,31 +203,65 @@ impl VideoPlayerApp {
                 let row_rect = ui.available_rect_before_wrap();
                 let center_x = row_rect.center().x;
 
-                // Left side: status hint
+                // Left side: status hint + frame interpolation toggle
+                let left_w = (center_x - row_rect.left() - 100.0).max(0.0);
                 ui.horizontal_centered(|ui| {
                     ui.allocate_ui_with_layout(
-                        vec2((center_x - row_rect.left() - 100.0).max(0.0), 36.0),
+                        vec2(left_w, 36.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            let status = if !has_media {
-                                "Drop an MP4 to start"
-                            } else if is_playing {
-                                "Playing"
-                            } else {
-                                "Paused"
-                            };
-                            let dot_color = if is_playing {
-                                Palette::MINT
-                            } else {
-                                Palette::TEXT_MUTED
-                            };
-                            let (dot_r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                            ui.painter().circle_filled(dot_r.center(), 3.5, dot_color);
-                            ui.label(
-                                egui::RichText::new(status)
-                                    .size(12.0)
-                                    .color(Palette::TEXT_MUTED),
-                            );
+                            let show_interp = left_w >= 88.0;
+                            let show_status = left_w >= 175.0 || !show_interp;
+
+                            if show_status {
+                                let status = if !has_media {
+                                    "Drop an MP4 to start"
+                                } else if is_playing {
+                                    "Playing"
+                                } else {
+                                    "Paused"
+                                };
+                                let dot_color = if is_playing {
+                                    Palette::MINT
+                                } else {
+                                    Palette::TEXT_MUTED
+                                };
+                                let (dot_r, _) =
+                                    ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                ui.painter().circle_filled(dot_r.center(), 3.5, dot_color);
+                                ui.label(
+                                    egui::RichText::new(status)
+                                        .size(12.0)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                                if show_interp {
+                                    ui.add_space(6.0);
+                                }
+                            }
+
+                            if show_interp {
+                                let interp_resp = draw_toggle_pill(
+                                    ui,
+                                    "프레임보간",
+                                    is_interp_enabled,
+                                    controls_enabled,
+                                );
+                                #[cfg(windows)]
+                                let interp_tip = if is_interp_enabled {
+                                    "프레임보간: ON (AMD AFMF 2.1 모드)\nAMD Adrenalin에서 AFMF 2.1을 켜고 전체화면으로 재생하세요."
+                                } else {
+                                    "프레임보간: OFF\n켜면 AMD AFMF 2.1 친화 프레임 페이싱으로 전환합니다."
+                                };
+                                #[cfg(not(windows))]
+                                let interp_tip = if is_interp_enabled {
+                                    "프레임보간: ON (OpenGL 셰이더 Linear 블렌딩)"
+                                } else {
+                                    "프레임보간: OFF\n켜면 OpenGL 셰이더 Linear 프레임 블렌딩을 활성화합니다."
+                                };
+                                if interp_resp.on_hover_text(interp_tip).clicked() {
+                                    action_toggle_interp = true;
+                                }
+                            }
                         },
                     );
 
@@ -312,6 +400,7 @@ impl VideoPlayerApp {
 
         // Apply deferred player actions outside UI borrow
         let mut toast_msg: Option<String> = None;
+        let mut clear_blend = false;
         if let Some(engine) = self.engine.as_mut() {
             if action_toggle_play {
                 engine.toggle_play_pause(ctx.clone());
@@ -319,13 +408,16 @@ impl VideoPlayerApp {
             }
             if action_stop {
                 engine.stop(ctx.clone());
+                clear_blend = true;
             }
             if let Some(delta) = action_seek_delta {
                 engine.seek_relative(delta, ctx.clone());
+                clear_blend = true;
             }
             if let Some(abs) = action_seek_abs {
                 let keep = engine.is_playing();
                 engine.seek(abs, keep, ctx.clone());
+                clear_blend = true;
             }
             if action_toggle_mute {
                 engine.toggle_mute();
@@ -338,8 +430,14 @@ impl VideoPlayerApp {
                 toast_msg = Some(format!("Speed {s:.1}x"));
             }
         }
+        if clear_blend {
+            self.invalidate_renderer_blend_history();
+        }
         if let Some(msg) = toast_msg {
             self.show_toast(msg);
+        }
+        if action_toggle_interp {
+            self.toggle_frame_interpolation(ctx);
         }
         if action_toggle_fullscreen {
             self.toggle_fullscreen(ctx);

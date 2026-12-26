@@ -1,0 +1,163 @@
+use std::time::Instant;
+
+/// Maximum elapsed gap (relative to nominal frame interval) before assuming a discontinuity
+/// such as a seek, resume from pause, or severe stall and dropping the previous blend frame.
+const MAX_CONTINUOUS_GAP_MULTIPLIER: f32 = 3.0;
+const MIN_DISCONTINUITY_THRESHOLD_SECS: f32 = 0.25;
+const DEFAULT_FRAME_INTERVAL_SECS: f32 = 1.0 / 24.0;
+const MIN_FRAME_INTERVAL_SECS: f32 = 1.0 / 240.0;
+const MAX_FRAME_INTERVAL_SECS: f32 = 1.0;
+
+/// Compute the linear blend factor in `[0.0, 1.0]` between the previous (`0.0`) and current (`1.0`)
+/// video frame. Returns `1.0` whenever blending is inactive, paused, or has no continuous history.
+pub fn compute_linear_blend_alpha(
+    blend_enabled: bool,
+    has_prev_frame: bool,
+    is_playing: bool,
+    elapsed_secs: f32,
+    frame_interval_secs: f32,
+) -> f32 {
+    if !blend_enabled
+        || !has_prev_frame
+        || !is_playing
+        || !frame_interval_secs.is_finite()
+        || frame_interval_secs <= 1e-6
+    {
+        return 1.0;
+    }
+    if !elapsed_secs.is_finite() {
+        return 1.0;
+    }
+    (elapsed_secs / frame_interval_secs).clamp(0.0, 1.0)
+}
+
+/// Tracks frame timing and continuity for GPU linear frame blending inside `YuvGlRenderer`.
+pub(super) struct FrameBlendState {
+    enabled: bool,
+    is_playing: bool,
+    has_prev_frame: bool,
+    frame_interval_secs: f32,
+    last_frame_at: Option<Instant>,
+    last_rendered_alpha: f32,
+}
+
+impl FrameBlendState {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: false,
+            is_playing: false,
+            has_prev_frame: false,
+            frame_interval_secs: DEFAULT_FRAME_INTERVAL_SECS,
+            last_frame_at: None,
+            last_rendered_alpha: 1.0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) fn has_prev_frame(&self) -> bool {
+        self.has_prev_frame
+    }
+
+    /// Enable or disable shader frame blending. Returns `true` if the visual output may change.
+    pub(super) fn set_enabled(&mut self, enabled: bool) -> bool {
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        self.has_prev_frame = false;
+        self.last_frame_at = None;
+        self.last_rendered_alpha = 1.0;
+        true
+    }
+
+    /// Clear previous-frame history on media load, seek, or stop so stale frames never ghost.
+    pub(super) fn reset(&mut self) {
+        self.has_prev_frame = false;
+        self.last_frame_at = None;
+        self.last_rendered_alpha = 1.0;
+    }
+
+    /// Update current playback state and nominal frame duration (`1 / (fps * speed)`).
+    /// Returns `true` when transitioning to paused while a blended frame was on screen.
+    pub(super) fn set_playback_state(&mut self, is_playing: bool, fps: f64, speed: f64) -> bool {
+        let clamped_fps = if fps.is_finite() && fps > 0.0 {
+            fps.clamp(1.0, 60.0)
+        } else {
+            24.0
+        };
+        let clamped_speed = if speed.is_finite() && speed > 0.0 {
+            speed.clamp(0.3, 4.0)
+        } else {
+            1.0
+        };
+        self.frame_interval_secs = (1.0 / (clamped_fps * clamped_speed))
+            .clamp(MIN_FRAME_INTERVAL_SECS as f64, MAX_FRAME_INTERVAL_SECS as f64)
+            as f32;
+
+        let was_playing = self.is_playing;
+        self.is_playing = is_playing;
+
+        if was_playing && !is_playing {
+            // Snap cleanly to the current frame while paused so pause stills stay crisp.
+            self.has_prev_frame = false;
+            self.last_frame_at = None;
+            if self.last_rendered_alpha < 0.999 {
+                self.last_rendered_alpha = 1.0;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Called right before uploading a newly decoded frame to GPU textures.
+    /// Returns `true` when the previously uploaded frame should be preserved in the ping-pong
+    /// previous slot for linear blending.
+    pub(super) fn on_frame_upload(
+        &mut self,
+        now: Instant,
+        same_dimensions: bool,
+        had_uploaded_frame: bool,
+    ) -> bool {
+        let max_gap = (self.frame_interval_secs * MAX_CONTINUOUS_GAP_MULTIPLIER)
+            .max(MIN_DISCONTINUITY_THRESHOLD_SECS);
+        let continuous = self.enabled
+            && self.is_playing
+            && had_uploaded_frame
+            && same_dimensions
+            && self
+                .last_frame_at
+                .is_some_and(|prev_at| now.saturating_duration_since(prev_at).as_secs_f32() <= max_gap);
+
+        self.has_prev_frame = continuous;
+        self.last_frame_at = Some(now);
+        continuous
+    }
+
+    /// Compute the blend alpha for the current draw call and report whether it changed since the
+    /// previous draw call (so downstream passes like FSR can mark their cache dirty).
+    pub(super) fn sample_alpha(&mut self, now: Instant) -> (f32, bool) {
+        let elapsed = self
+            .last_frame_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f32())
+            .unwrap_or(self.frame_interval_secs);
+        let alpha = compute_linear_blend_alpha(
+            self.enabled,
+            self.has_prev_frame,
+            self.is_playing,
+            elapsed,
+            self.frame_interval_secs,
+        );
+        let changed = (alpha - self.last_rendered_alpha).abs() > 1e-4;
+        self.last_rendered_alpha = alpha;
+        (alpha, changed)
+    }
+
+    /// True while playback is actively interpolating between two frames and needs continuous repaints.
+    pub(super) fn needs_continuous_repaint(&self) -> bool {
+        self.enabled && self.is_playing
+    }
+}

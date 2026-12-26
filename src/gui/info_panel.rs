@@ -90,6 +90,7 @@ impl VideoPlayerApp {
                             };
                             info_row(ui, "Decoder", &decode_mode);
                             info_row(ui, "Upscaler", fsr_status.info_label());
+                            info_row(ui, "Interpolation", self.frame_interpolation_info_label());
                             if let Some(err) = &hw_error {
                                 ui.add_space(4.0);
                                 ui.add(

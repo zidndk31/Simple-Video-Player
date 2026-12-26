@@ -238,6 +238,10 @@ fn test_yuv_gl_renderer_recycles_replaced_pending_frames_and_resets_for_media() 
         "u_tex_y",
         "u_tex_u",
         "u_tex_v",
+        "u_prev_tex_y",
+        "u_prev_tex_u",
+        "u_prev_tex_v",
+        "u_blend_alpha",
         "u_yuv_scale",
         "u_chroma_coeffs",
     ] {
@@ -247,3 +251,76 @@ fn test_yuv_gl_renderer_recycles_replaced_pending_frames_and_resets_for_media() 
         );
     }
 }
+
+#[test]
+fn test_linear_frame_blend_alpha_and_state_transitions() {
+    use crate::playback::compute_linear_blend_alpha;
+    use std::time::Duration;
+
+    // Inactive, missing history, paused, or invalid interval must always snap to 1.0 (current frame).
+    assert_eq!(compute_linear_blend_alpha(false, true, true, 0.01, 0.04), 1.0);
+    assert_eq!(compute_linear_blend_alpha(true, false, true, 0.01, 0.04), 1.0);
+    assert_eq!(compute_linear_blend_alpha(true, true, false, 0.01, 0.04), 1.0);
+    assert_eq!(compute_linear_blend_alpha(true, true, true, 0.01, 0.0), 1.0);
+    assert_eq!(compute_linear_blend_alpha(true, true, true, f32::NAN, 0.04), 1.0);
+
+    // Active continuous playback interpolates linearly across [0.0, 1.0].
+    assert!((compute_linear_blend_alpha(true, true, true, 0.0, 0.04) - 0.0).abs() < 1e-6);
+    assert!((compute_linear_blend_alpha(true, true, true, 0.02, 0.04) - 0.5).abs() < 1e-6);
+    assert!((compute_linear_blend_alpha(true, true, true, 0.04, 0.04) - 1.0).abs() < 1e-6);
+    assert!((compute_linear_blend_alpha(true, true, true, 0.10, 0.04) - 1.0).abs() < 1e-6);
+
+    let mut state = FrameBlendState::new();
+    assert!(!state.is_enabled());
+    assert!(state.set_enabled(true));
+    assert!(!state.set_enabled(true));
+    state.set_playback_state(true, 25.0, 1.0); // 40ms frame interval
+
+    let t0 = Instant::now();
+    // First uploaded frame has no predecessor yet.
+    assert!(!state.on_frame_upload(t0, true, false));
+    assert!(!state.has_prev_frame());
+    assert_eq!(state.sample_alpha(t0).0, 1.0);
+
+    // Next frame 40ms later with matching dimensions promotes the previous slot.
+    let t1 = t0 + Duration::from_millis(40);
+    assert!(state.on_frame_upload(t1, true, true));
+    assert!(state.has_prev_frame());
+    let (a0, changed0) = state.sample_alpha(t1);
+    assert!((a0 - 0.0).abs() < 1e-5 && changed0);
+    let (a_mid, changed_mid) = state.sample_alpha(t1 + Duration::from_millis(20));
+    assert!((a_mid - 0.5).abs() < 1e-3 && changed_mid);
+
+    // Dimension change or large discontinuity drops history to avoid cross-scene ghosting.
+    let t2 = t1 + Duration::from_millis(40);
+    assert!(!state.on_frame_upload(t2, false, true));
+    assert!(!state.has_prev_frame());
+
+    let t3 = t2 + Duration::from_millis(40);
+    assert!(state.on_frame_upload(t3, true, true));
+    assert!(state.has_prev_frame());
+    let t_jump = t3 + Duration::from_millis(500);
+    assert!(!state.on_frame_upload(t_jump, true, true));
+    assert!(!state.has_prev_frame());
+
+    // Pausing snaps cleanly back to current frame (alpha = 1.0).
+    let t4 = t_jump + Duration::from_millis(40);
+    assert!(state.on_frame_upload(t4, true, true));
+    let _ = state.sample_alpha(t4 + Duration::from_millis(10));
+    assert!(state.set_playback_state(false, 25.0, 1.0));
+    assert!(!state.has_prev_frame());
+    assert_eq!(state.sample_alpha(t4 + Duration::from_millis(20)).0, 1.0);
+
+    // Renderer wrapper preserves blend toggle across media resets and clears history on invalidate.
+    let renderer_arc = YuvGlRenderer::new(None);
+    let mut r = renderer_arc.lock().unwrap();
+    assert!(!r.is_frame_blend_enabled());
+    assert!(!r.needs_continuous_repaint());
+    r.set_frame_blend_enabled(true);
+    r.set_playback_state(true, 24.0, 1.0);
+    assert!(r.is_frame_blend_enabled());
+    assert!(!r.needs_continuous_repaint()); // No frame uploaded/queued yet
+    r.invalidate_blend_history();
+    assert!(r.is_frame_blend_enabled());
+}
+
