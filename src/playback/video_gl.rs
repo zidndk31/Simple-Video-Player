@@ -6,7 +6,7 @@ use super::fsr::{
     bind_fs_quad_attribs, link_program, rotated_dimensions, FsrPipeline, FsrStatus,
 };
 use super::gl_shaders::{FRAG_SHADER, VERT_SHADER};
-use super::memc::MemcPipeline;
+use super::memc::{detect_scene_cut, extract_luma_thumb, MemcPipeline, SCENE_THUMB_LEN};
 pub use super::yuv_color::{rotation_quarters_cos_sin, YuvColorParams};
 use crate::ffmpeg::MediaInfo;
 use eframe::egui;
@@ -57,6 +57,7 @@ pub struct YuvGlRenderer {
     interpolation_status: InterpolationStatus,
     fps_meter: RenderFpsMeter,
     frame_blend: FrameBlendState,
+    last_luma_thumb: Option<[u8; SCENE_THUMB_LEN]>,
     pending_frame: Option<(VideoFrame, Option<FramePool>)>,
     has_uploaded_frame: bool,
     frame_size: [u32; 2],
@@ -78,6 +79,7 @@ impl YuvGlRenderer {
             interpolation_status: InterpolationStatus::Off,
             fps_meter: RenderFpsMeter::new(),
             frame_blend: FrameBlendState::new(),
+            last_luma_thumb: None,
             pending_frame: None,
             has_uploaded_frame: false,
             frame_size: [0, 0],
@@ -108,6 +110,7 @@ impl YuvGlRenderer {
         self.pending_frame = None;
         self.has_uploaded_frame = false;
         self.frame_blend.reset();
+        self.last_luma_thumb = None;
         self.fps_meter.reset();
         if let Some(memc) = self.memc_pipeline.as_mut() {
             memc.invalidate();
@@ -142,6 +145,7 @@ impl YuvGlRenderer {
         let changed = self.frame_blend.set_enabled(enabled);
         self.interpolation_status = self.enabled_interp_idle_status();
         if changed {
+            self.last_luma_thumb = None;
             if let Some(memc) = self.memc_pipeline.as_mut() {
                 memc.invalidate();
             }
@@ -167,6 +171,7 @@ impl YuvGlRenderer {
     /// Clear previous blend history (e.g. on seek or stop) so non-adjacent frames never blend.
     pub fn invalidate_blend_history(&mut self) {
         self.frame_blend.reset();
+        self.last_luma_thumb = None;
         if let Some(memc) = self.memc_pipeline.as_mut() {
             memc.invalidate();
         }
@@ -184,6 +189,7 @@ impl YuvGlRenderer {
             }
         }
         if !is_playing {
+            self.last_luma_thumb = None;
             self.fps_meter.reset();
             if let Some(memc) = self.memc_pipeline.as_mut() {
                 memc.invalidate();
@@ -271,13 +277,26 @@ impl YuvGlRenderer {
         let now = Instant::now();
         let mut uploaded_new_frame = false;
         if let Some((frame, pool)) = self.pending_frame.take() {
+            let next_thumb = if self.frame_blend.is_enabled() {
+                extract_luma_thumb(&frame.data, frame.width, frame.height)
+            } else {
+                None
+            };
+            let scene_cut = match (self.last_luma_thumb.as_ref(), next_thumb.as_ref()) {
+                (Some(prev), Some(curr)) => detect_scene_cut(prev, curr),
+                _ => false,
+            };
+            self.last_luma_thumb = next_thumb;
+
             let mut estimate_args: Option<([u32; 2], glow::Texture, glow::Texture)> = None;
             if let Some(res) = self.gl_res.as_mut() {
                 let same_dims =
                     res.planes[res.curr_slot].allocated_size == [frame.width, frame.height];
-                let continuous = self
-                    .frame_blend
-                    .on_frame_upload(now, same_dims, self.has_uploaded_frame);
+                let continuous = self.frame_blend.on_frame_upload(
+                    now,
+                    same_dims && !scene_cut,
+                    self.has_uploaded_frame,
+                );
                 if continuous {
                     res.curr_slot = 1 - res.curr_slot;
                 }

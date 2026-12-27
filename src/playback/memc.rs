@@ -7,16 +7,21 @@ use super::memc_shaders::{
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 
-const MEMC_MAX_FINE_SIDE: u32 = 320;
+const MEMC_MAX_FINE_SIDE: u32 = 480;
 const MEMC_MIN_FINE_SIDE: u32 = 32;
+const MEMC_MIN_MID_SIDE: u32 = 16;
 const MEMC_MIN_COARSE_SIDE: u32 = 16;
 
-/// Compute `(fine_size, coarse_size)` pyramid dimensions for Optical Flow estimation.
-/// Preserves aspect ratio, caps the longest fine side at `320` pixels, never upscales smaller
-/// inputs, and returns `([0, 0], [0, 0])` when either coded dimension is zero.
-pub fn compute_memc_pyramid_sizes(coded_w: u32, coded_h: u32) -> ([u32; 2], [u32; 2]) {
+pub(super) const SCENE_THUMB_W: usize = 32;
+pub(super) const SCENE_THUMB_H: usize = 18;
+pub(super) const SCENE_THUMB_LEN: usize = SCENE_THUMB_W * SCENE_THUMB_H;
+
+/// Compute `(fine_size, mid_size, coarse_size)` pyramid dimensions for Optical Flow estimation.
+/// Preserves aspect ratio, caps the longest fine side at `480` pixels, never upscales smaller
+/// inputs, and returns zeroed dimensions when either coded dimension is zero.
+pub fn compute_memc_pyramid_sizes(coded_w: u32, coded_h: u32) -> ([u32; 2], [u32; 2], [u32; 2]) {
     if coded_w == 0 || coded_h == 0 {
-        return ([0, 0], [0, 0]);
+        return ([0, 0], [0, 0], [0, 0]);
     }
     let long = coded_w.max(coded_h);
     let (fine_w, fine_h) = if long > MEMC_MAX_FINE_SIDE {
@@ -28,9 +33,57 @@ pub fn compute_memc_pyramid_sizes(coded_w: u32, coded_h: u32) -> ([u32; 2], [u32
     } else {
         (coded_w, coded_h)
     };
-    let coarse_w = (fine_w / 2).max(MEMC_MIN_COARSE_SIDE).min(fine_w);
-    let coarse_h = (fine_h / 2).max(MEMC_MIN_COARSE_SIDE).min(fine_h);
-    ([fine_w, fine_h], [coarse_w, coarse_h])
+    let mid_w = fine_w.div_ceil(2).max(MEMC_MIN_MID_SIDE).min(fine_w);
+    let mid_h = fine_h.div_ceil(2).max(MEMC_MIN_MID_SIDE).min(fine_h);
+    let coarse_w = mid_w.div_ceil(2).max(MEMC_MIN_COARSE_SIDE).min(mid_w);
+    let coarse_h = mid_h.div_ceil(2).max(MEMC_MIN_COARSE_SIDE).min(mid_h);
+    ([fine_w, fine_h], [mid_w, mid_h], [coarse_w, coarse_h])
+}
+
+/// Extract a center-aligned `32x18` luma thumbnail from a Y plane for fast scene-cut detection.
+pub(super) fn extract_luma_thumb(
+    y_plane: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<[u8; SCENE_THUMB_LEN]> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let needed = w.checked_mul(h)?;
+    if y_plane.len() < needed {
+        return None;
+    }
+    let mut thumb = [0_u8; SCENE_THUMB_LEN];
+    for ty in 0..SCENE_THUMB_H {
+        let sy = (((ty * 2 + 1) * h) / (2 * SCENE_THUMB_H)).min(h - 1);
+        let row = sy * w;
+        for tx in 0..SCENE_THUMB_W {
+            let sx = (((tx * 2 + 1) * w) / (2 * SCENE_THUMB_W)).min(w - 1);
+            thumb[ty * SCENE_THUMB_W + tx] = y_plane[row + sx];
+        }
+    }
+    Some(thumb)
+}
+
+/// Return `true` when two consecutive `32x18` luma thumbnails indicate a global scene cut.
+pub(super) fn detect_scene_cut(
+    prev: &[u8; SCENE_THUMB_LEN],
+    curr: &[u8; SCENE_THUMB_LEN],
+) -> bool {
+    let mut abs_sum: u32 = 0;
+    let mut changed: usize = 0;
+    for (&a, &b) in prev.iter().zip(curr.iter()) {
+        let diff = a.abs_diff(b);
+        abs_sum += diff as u32;
+        if diff >= 36 {
+            changed += 1;
+        }
+    }
+    let mad = abs_sum as f32 / (SCENE_THUMB_LEN as f32 * 255.0_f32);
+    let changed_ratio = changed as f32 / SCENE_THUMB_LEN as f32;
+    mad >= 0.18_f32 || (mad >= 0.13_f32 && changed_ratio >= 0.55_f32)
 }
 
 struct FlowFbo {
@@ -41,13 +94,22 @@ struct FlowFbo {
 }
 
 impl FlowFbo {
-    unsafe fn new(gl: &glow::Context, is_float: bool) -> Result<Self, String> {
+    unsafe fn new(
+        gl: &glow::Context,
+        is_float: bool,
+        linear_filter: bool,
+    ) -> Result<Self, String> {
+        let filter = if linear_filter {
+            glow::LINEAR as i32
+        } else {
+            glow::NEAREST as i32
+        };
         unsafe {
             let fbo = gl.create_framebuffer()?;
             let tex = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_WRAP_S,
@@ -167,10 +229,10 @@ impl MemcPass {
     }
 }
 
-/// 2-level bidirectional Optical Flow (MEMC) OpenGL estimator executed once per decoded frame pair.
+/// 3-level bidirectional Optical Flow (MEMC) OpenGL estimator executed once per decoded frame pair.
 pub(super) struct MemcPipeline {
     luma_pass: MemcPass,
-    luma_u_inv_src: Option<glow::UniformLocation>,
+    luma_u_inv_dst: Option<glow::UniformLocation>,
 
     down_pass: MemcPass,
     down_u_inv_src: Option<glow::UniformLocation>,
@@ -181,13 +243,16 @@ pub(super) struct MemcPipeline {
     fine_pass: MemcPass,
     fine_u_inv_size: Option<glow::UniformLocation>,
     fine_u_coarse_inv_size: Option<glow::UniformLocation>,
+    fine_u_subpixel_enable: Option<glow::UniformLocation>,
 
     smooth_pass: MemcPass,
     smooth_u_inv_size: Option<glow::UniformLocation>,
 
     fbo_luma_fine: FlowFbo,
+    fbo_luma_mid: FlowFbo,
     fbo_luma_coarse: FlowFbo,
     fbo_flow_coarse: FlowFbo,
+    fbo_flow_mid: FlowFbo,
     fbo_flow_fine: FlowFbo,
     fbo_flow_smooth: FlowFbo,
 
@@ -248,9 +313,18 @@ impl MemcPipeline {
                     }
                 };
 
-            let mut fbos: Vec<FlowFbo> = Vec::with_capacity(5);
-            for is_float in [false, false, true, true, true] {
-                match FlowFbo::new(gl, is_float) {
+            let fbo_specs = [
+                (false, true),  // fbo_luma_fine
+                (false, true),  // fbo_luma_mid
+                (false, true),  // fbo_luma_coarse
+                (true, false),  // fbo_flow_coarse (GL_NEAREST)
+                (true, false),  // fbo_flow_mid (GL_NEAREST)
+                (true, false),  // fbo_flow_fine (GL_NEAREST)
+                (true, true),   // fbo_flow_smooth (GL_LINEAR)
+            ];
+            let mut fbos: Vec<FlowFbo> = Vec::with_capacity(fbo_specs.len());
+            for (is_float, linear_filter) in fbo_specs {
+                match FlowFbo::new(gl, is_float, linear_filter) {
                     Ok(f) => fbos.push(f),
                     Err(e) => {
                         for f in fbos {
@@ -267,8 +341,10 @@ impl MemcPipeline {
             }
             let mut it = fbos.into_iter();
             let fbo_luma_fine = it.next().unwrap();
+            let fbo_luma_mid = it.next().unwrap();
             let fbo_luma_coarse = it.next().unwrap();
             let fbo_flow_coarse = it.next().unwrap();
+            let fbo_flow_mid = it.next().unwrap();
             let fbo_flow_fine = it.next().unwrap();
             let fbo_flow_smooth = it.next().unwrap();
 
@@ -282,7 +358,7 @@ impl MemcPipeline {
                 gl.get_uniform_location(luma_pass.program, "u_curr_y").as_ref(),
                 1,
             );
-            let luma_u_inv_src = gl.get_uniform_location(luma_pass.program, "u_inv_src_size");
+            let luma_u_inv_dst = gl.get_uniform_location(luma_pass.program, "u_inv_dst_size");
 
             gl.use_program(Some(down_pass.program));
             gl.uniform_1_i32(
@@ -310,6 +386,8 @@ impl MemcPipeline {
             let fine_u_inv_size = gl.get_uniform_location(fine_pass.program, "u_inv_size");
             let fine_u_coarse_inv_size =
                 gl.get_uniform_location(fine_pass.program, "u_coarse_inv_size");
+            let fine_u_subpixel_enable =
+                gl.get_uniform_location(fine_pass.program, "u_subpixel_enable");
 
             gl.use_program(Some(smooth_pass.program));
             gl.uniform_1_i32(
@@ -325,7 +403,7 @@ impl MemcPipeline {
 
             Ok(Self {
                 luma_pass,
-                luma_u_inv_src,
+                luma_u_inv_dst,
                 down_pass,
                 down_u_inv_src,
                 coarse_pass,
@@ -333,11 +411,14 @@ impl MemcPipeline {
                 fine_pass,
                 fine_u_inv_size,
                 fine_u_coarse_inv_size,
+                fine_u_subpixel_enable,
                 smooth_pass,
                 smooth_u_inv_size,
                 fbo_luma_fine,
+                fbo_luma_mid,
                 fbo_luma_coarse,
                 fbo_flow_coarse,
+                fbo_flow_mid,
                 fbo_flow_fine,
                 fbo_flow_smooth,
                 use_sized_rgba8: true,
@@ -355,7 +436,8 @@ impl MemcPipeline {
         prev_tex_y: glow::Texture,
         curr_tex_y: glow::Texture,
     ) -> Result<glow::Texture, String> {
-        let (fine_sz, coarse_sz) = compute_memc_pyramid_sizes(coded_size[0], coded_size[1]);
+        let (fine_sz, mid_sz, coarse_sz) =
+            compute_memc_pyramid_sizes(coded_size[0], coded_size[1]);
         if fine_sz[0] == 0 || fine_sz[1] == 0 {
             self.flow_valid = false;
             return Err("zero coded video dimensions".to_string());
@@ -370,40 +452,53 @@ impl MemcPipeline {
 
             self.fbo_luma_fine
                 .ensure_size(gl, fine_sz, self.use_sized_rgba8)?;
+            self.fbo_luma_mid
+                .ensure_size(gl, mid_sz, self.use_sized_rgba8)?;
             self.fbo_luma_coarse
                 .ensure_size(gl, coarse_sz, self.use_sized_rgba8)?;
             self.fbo_flow_coarse
                 .ensure_size(gl, coarse_sz, self.use_sized_rgba8)?;
+            self.fbo_flow_mid
+                .ensure_size(gl, mid_sz, self.use_sized_rgba8)?;
             self.fbo_flow_fine
                 .ensure_size(gl, fine_sz, self.use_sized_rgba8)?;
             self.fbo_flow_smooth
                 .ensure_size(gl, fine_sz, self.use_sized_rgba8)?;
 
-            let inv_coded = [1.0_f32 / coded_size[0] as f32, 1.0_f32 / coded_size[1] as f32];
             let inv_fine = [1.0_f32 / fine_sz[0] as f32, 1.0_f32 / fine_sz[1] as f32];
+            let inv_mid = [1.0_f32 / mid_sz[0] as f32, 1.0_f32 / mid_sz[1] as f32];
             let inv_coarse = [1.0_f32 / coarse_sz[0] as f32, 1.0_f32 / coarse_sz[1] as f32];
 
-            // Pass 1: pack fine luma pair (prev -> R, curr -> G)
+            // Pass 1: pack fine luma pair with 4x4 stratified area average (prev -> R, curr -> G)
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo_luma_fine.fbo));
             gl.viewport(0, 0, fine_sz[0] as i32, fine_sz[1] as i32);
             gl.use_program(Some(self.luma_pass.program));
-            gl.uniform_2_f32(self.luma_u_inv_src.as_ref(), inv_coded[0], inv_coded[1]);
+            gl.uniform_2_f32(self.luma_u_inv_dst.as_ref(), inv_fine[0], inv_fine[1]);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(prev_tex_y));
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(curr_tex_y));
             self.luma_pass.quad.draw(gl);
 
-            // Pass 2: downsample fine luma pair -> coarse luma pair
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo_luma_coarse.fbo));
-            gl.viewport(0, 0, coarse_sz[0] as i32, coarse_sz[1] as i32);
+            // Pass 2a: downsample fine luma pair -> mid luma pair
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo_luma_mid.fbo));
+            gl.viewport(0, 0, mid_sz[0] as i32, mid_sz[1] as i32);
             gl.use_program(Some(self.down_pass.program));
             gl.uniform_2_f32(self.down_u_inv_src.as_ref(), inv_fine[0], inv_fine[1]);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.fbo_luma_fine.tex));
             self.down_pass.quad.draw(gl);
 
-            // Pass 3: coarse bidirectional SAD block matching
+            // Pass 2b: downsample mid luma pair -> coarse luma pair
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo_luma_coarse.fbo));
+            gl.viewport(0, 0, coarse_sz[0] as i32, coarse_sz[1] as i32);
+            gl.use_program(Some(self.down_pass.program));
+            gl.uniform_2_f32(self.down_u_inv_src.as_ref(), inv_mid[0], inv_mid[1]);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.fbo_luma_mid.tex));
+            self.down_pass.quad.draw(gl);
+
+            // Pass 3: coarse bidirectional 3x3 SAD block matching
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo_flow_coarse.fbo));
             gl.viewport(0, 0, coarse_sz[0] as i32, coarse_sz[1] as i32);
             gl.use_program(Some(self.coarse_pass.program));
@@ -416,23 +511,41 @@ impl MemcPipeline {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.fbo_luma_coarse.tex));
             self.coarse_pass.quad.draw(gl);
 
-            // Pass 4: fine candidate selection, refinement, and parabolic subpixel fit
+            // Pass 4a (Mid): propagate coarse candidates into mid level (integer-step only)
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo_flow_mid.fbo));
+            gl.viewport(0, 0, mid_sz[0] as i32, mid_sz[1] as i32);
+            gl.use_program(Some(self.fine_pass.program));
+            gl.uniform_2_f32(self.fine_u_inv_size.as_ref(), inv_mid[0], inv_mid[1]);
+            gl.uniform_2_f32(
+                self.fine_u_coarse_inv_size.as_ref(),
+                inv_coarse[0],
+                inv_coarse[1],
+            );
+            gl.uniform_1_f32(self.fine_u_subpixel_enable.as_ref(), 0.0_f32);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.fbo_luma_mid.tex));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.fbo_flow_coarse.tex));
+            self.fine_pass.quad.draw(gl);
+
+            // Pass 4b (Fine): propagate mid candidates, refine, and apply guarded parabolic fit
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo_flow_fine.fbo));
             gl.viewport(0, 0, fine_sz[0] as i32, fine_sz[1] as i32);
             gl.use_program(Some(self.fine_pass.program));
             gl.uniform_2_f32(self.fine_u_inv_size.as_ref(), inv_fine[0], inv_fine[1]);
             gl.uniform_2_f32(
                 self.fine_u_coarse_inv_size.as_ref(),
-                inv_coarse[0],
-                inv_coarse[1],
+                inv_mid[0],
+                inv_mid[1],
             );
+            gl.uniform_1_f32(self.fine_u_subpixel_enable.as_ref(), 1.0_f32);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.fbo_luma_fine.tex));
             gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.fbo_flow_coarse.tex));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.fbo_flow_mid.tex));
             self.fine_pass.quad.draw(gl);
 
-            // Pass 5: edge-aware bilateral smoothing & confidence map
+            // Pass 5: cross vector median, edge-aware bilateral smoothing & zero-motion verify
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo_flow_smooth.fbo));
             gl.viewport(0, 0, fine_sz[0] as i32, fine_sz[1] as i32);
             gl.use_program(Some(self.smooth_pass.program));
@@ -470,8 +583,10 @@ impl MemcPipeline {
     pub(super) unsafe fn destroy(self, gl: &glow::Context) {
         unsafe {
             self.fbo_luma_fine.destroy(gl);
+            self.fbo_luma_mid.destroy(gl);
             self.fbo_luma_coarse.destroy(gl);
             self.fbo_flow_coarse.destroy(gl);
+            self.fbo_flow_mid.destroy(gl);
             self.fbo_flow_fine.destroy(gl);
             self.fbo_flow_smooth.destroy(gl);
             self.luma_pass.destroy(gl);

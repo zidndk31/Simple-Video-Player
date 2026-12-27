@@ -5,20 +5,38 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn test_compute_memc_pyramid_sizes() {
-    assert_eq!(compute_memc_pyramid_sizes(0, 1080), ([0, 0], [0, 0]));
-    assert_eq!(compute_memc_pyramid_sizes(1920, 0), ([0, 0], [0, 0]));
+    assert_eq!(compute_memc_pyramid_sizes(0, 1080), ([0, 0], [0, 0], [0, 0]));
+    assert_eq!(compute_memc_pyramid_sizes(1920, 0), ([0, 0], [0, 0], [0, 0]));
 
-    // 4K & 1080p landscape cap longest fine side at 320 preserving 16:9 ratio.
-    assert_eq!(compute_memc_pyramid_sizes(3840, 2160), ([320, 180], [160, 90]));
-    assert_eq!(compute_memc_pyramid_sizes(1920, 1080), ([320, 180], [160, 90]));
+    // 4K & 1080p landscape cap longest fine side at 480 preserving 16:9 ratio across 3 levels.
+    assert_eq!(
+        compute_memc_pyramid_sizes(3840, 2160),
+        ([480, 270], [240, 135], [120, 68])
+    );
+    assert_eq!(
+        compute_memc_pyramid_sizes(1920, 1080),
+        ([480, 270], [240, 135], [120, 68])
+    );
 
     // 4K portrait preserves 9:16 ratio symmetrically.
-    assert_eq!(compute_memc_pyramid_sizes(2160, 3840), ([180, 320], [90, 160]));
+    assert_eq!(
+        compute_memc_pyramid_sizes(2160, 3840),
+        ([270, 480], [135, 240], [68, 120])
+    );
 
-    // Small videos are never upscaled, while coarse stays >= 16 and <= fine.
-    assert_eq!(compute_memc_pyramid_sizes(240, 136), ([240, 136], [120, 68]));
-    assert_eq!(compute_memc_pyramid_sizes(24, 24), ([24, 24], [16, 16]));
-    assert_eq!(compute_memc_pyramid_sizes(12, 12), ([12, 12], [12, 12]));
+    // Small videos are never upscaled, while mid/coarse stay >= 16 and <= parent.
+    assert_eq!(
+        compute_memc_pyramid_sizes(240, 136),
+        ([240, 136], [120, 68], [60, 34])
+    );
+    assert_eq!(
+        compute_memc_pyramid_sizes(24, 24),
+        ([24, 24], [16, 16], [16, 16])
+    );
+    assert_eq!(
+        compute_memc_pyramid_sizes(12, 12),
+        ([12, 12], [12, 12], [12, 12])
+    );
 }
 
 #[test]
@@ -34,7 +52,7 @@ fn test_memc_shader_uniforms_and_attributes_stay_in_sync() {
         (
             "MEMC_LUMA_FRAG_SHADER",
             MEMC_LUMA_FRAG_SHADER,
-            &["u_prev_y", "u_curr_y", "u_inv_src_size"],
+            &["u_prev_y", "u_curr_y", "u_inv_dst_size"],
         ),
         (
             "MEMC_DOWN_FRAG_SHADER",
@@ -49,7 +67,13 @@ fn test_memc_shader_uniforms_and_attributes_stay_in_sync() {
         (
             "MEMC_FINE_FRAG_SHADER",
             MEMC_FINE_FRAG_SHADER,
-            &["u_luma_tex", "u_coarse_flow", "u_inv_size", "u_coarse_inv_size"],
+            &[
+                "u_luma_tex",
+                "u_coarse_flow",
+                "u_inv_size",
+                "u_coarse_inv_size",
+                "u_subpixel_enable",
+            ],
         ),
         (
             "MEMC_SMOOTH_FRAG_SHADER",
@@ -134,4 +158,72 @@ fn test_should_record_render_fps_filters_redundant_ui_repaints() {
     assert!(should_record_render_fps(false, true, true));
     // Redundant repaint at an unchanged alpha (e.g. held at 1.0) must NOT count.
     assert!(!should_record_render_fps(false, true, false));
+}
+
+#[test]
+fn test_extract_luma_thumb_and_scene_cut_detection() {
+    // Zero dimensions or truncated buffers return None.
+    assert!(extract_luma_thumb(&[], 0, 100).is_none());
+    assert!(extract_luma_thumb(&[], 100, 0).is_none());
+    assert!(extract_luma_thumb(&[0_u8; 99], 10, 10).is_none());
+
+    // Identical frames do not trigger a scene cut.
+    let dark = [24_u8; SCENE_THUMB_LEN];
+    let bright = [220_u8; SCENE_THUMB_LEN];
+    assert!(!detect_scene_cut(&dark, &dark));
+
+    // Small gradual brightness shift / panning stays continuous.
+    let mut shifted = dark;
+    for (i, px) in shifted.iter_mut().enumerate() {
+        *px = if i % 4 == 0 { 40 } else { 28 };
+    }
+    assert!(!detect_scene_cut(&dark, &shifted));
+
+    // Hard bright <-> dark cut triggers immediately.
+    assert!(detect_scene_cut(&dark, &bright));
+    assert!(detect_scene_cut(&bright, &dark));
+
+    // High-contrast pattern switch triggers scene cut.
+    let mut checker_a = [0_u8; SCENE_THUMB_LEN];
+    let mut checker_b = [0_u8; SCENE_THUMB_LEN];
+    for y in 0..SCENE_THUMB_H {
+        for x in 0..SCENE_THUMB_W {
+            let idx = y * SCENE_THUMB_W + x;
+            let odd = (x + y) % 2 == 1;
+            checker_a[idx] = if odd { 210 } else { 30 };
+            checker_b[idx] = if odd { 30 } else { 210 };
+        }
+    }
+    assert!(detect_scene_cut(&checker_a, &checker_b));
+
+    // 2.39:1 letterboxed cut (black top/bottom bars ~22% of frame height, content changes cleanly).
+    let (w, h) = (320_u32, 180_u32);
+    let mut lb_a = vec![16_u8; (w * h) as usize];
+    let mut lb_b = vec![16_u8; (w * h) as usize];
+    for y in 22..158 {
+        let row = y * w as usize;
+        for x in 0..w as usize {
+            lb_a[row + x] = 60;
+            lb_b[row + x] = 115;
+        }
+    }
+    let thumb_a = extract_luma_thumb(&lb_a, w, h).expect("thumb_a");
+    let thumb_b = extract_luma_thumb(&lb_b, w, h).expect("thumb_b");
+    assert!(detect_scene_cut(&thumb_a, &thumb_b));
+}
+
+#[test]
+fn test_memc_synthesis_shader_has_anti_smudge_guards() {
+    use crate::playback::gl_shaders::FRAG_SHADER;
+
+    for token in ["warp_err", "static_err", "nearest_t", "use_static", "bad_flow"] {
+        assert!(
+            FRAG_SHADER.contains(token),
+            "FRAG_SHADER missing anti-smudge guard `{token}`"
+        );
+    }
+    assert!(
+        !FRAG_SHADER.contains("f.xy * f.z"),
+        "FRAG_SHADER must not scale flow vector by confidence"
+    );
 }

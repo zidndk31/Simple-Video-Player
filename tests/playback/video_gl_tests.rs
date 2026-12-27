@@ -328,5 +328,27 @@ fn test_linear_frame_blend_alpha_and_state_transitions() {
     r.invalidate_blend_history();
     assert!(r.is_frame_blend_enabled());
     assert_eq!(r.interpolation_status(), InterpolationStatus::Ready);
+
+    // Cached scene-cut thumbnail must clear on reset, invalidation, toggle, and pause.
+    let dummy_thumb = [42_u8; SCENE_THUMB_LEN];
+    r.last_luma_thumb = Some(dummy_thumb);
+    r.reset_for_media(&sample_media(1920, 1080, None, None));
+    assert!(r.last_luma_thumb.is_none());
+
+    r.last_luma_thumb = Some(dummy_thumb);
+    r.invalidate_blend_history();
+    assert!(r.last_luma_thumb.is_none());
+
+    r.last_luma_thumb = Some(dummy_thumb);
+    r.set_frame_blend_enabled(false);
+    assert!(r.last_luma_thumb.is_none());
+
+    r.last_luma_thumb = Some(dummy_thumb);
+    r.set_frame_blend_enabled(true);
+    assert!(r.last_luma_thumb.is_none());
+
+    r.last_luma_thumb = Some(dummy_thumb);
+    r.set_playback_state(false, 24.0, 1.0);
+    assert!(r.last_luma_thumb.is_none());
 }
 
