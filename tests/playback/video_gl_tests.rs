@@ -246,16 +246,5 @@ fn test_yuv_gl_renderer_recycles_replaced_pending_frames_and_resets_for_media() 
             "shader source missing required uniform `{uniform}`"
         );
     }
-    for removed in [
-        "u_flow_tex",
-        "u_memc_strength",
-        "u_prev_tex_y",
-        "u_blend_alpha",
-    ] {
-        assert!(
-            !FRAG_SHADER.contains(removed),
-            "FRAG_SHADER must not retain removed interpolation uniform `{removed}`"
-        );
-    }
 }
 

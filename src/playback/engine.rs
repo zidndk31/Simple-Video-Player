@@ -61,9 +61,9 @@ pub(super) fn reap_child_slot(slot: &ChildSlot) {
 }
 
 /// Active decoding session tied to a single seek/speed origin.
-struct DecodeSession {
+pub(super) struct DecodeSession {
     cancel: Arc<AtomicBool>,
-    ended: Arc<AtomicBool>,
+    pub(super) ended: Arc<AtomicBool>,
     video_child: ChildSlot,
     audio_child: ChildSlot,
     video_handle: Option<JoinHandle<()>>,
@@ -122,7 +122,7 @@ pub struct PlayerEngine {
     pub(super) clock: Arc<Mutex<SharedClock>>,
     latest_frame: Arc<Mutex<Option<VideoFrame>>>,
     frame_pool: FramePool,
-    session: Option<DecodeSession>,
+    pub(super) session: Option<DecodeSession>,
     last_seek_spawn: Option<Instant>,
     pending_seek: Option<PendingSeek>,
 
@@ -294,10 +294,14 @@ impl PlayerEngine {
         if self.playing {
             self.pause();
         } else {
-            // If we reached the end, restart cleanly from 0.
+            // If we reached the end (including containers with unknown duration=0), restart cleanly from 0.
+            let ended = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.ended.load(Ordering::Relaxed));
             let pos = self.position();
             let dur = self.duration();
-            if dur > 0.0 && pos >= dur - 0.15 {
+            if ended || (dur > 0.0 && pos >= dur - 0.15) {
                 self.seek(0.0, true, ctx);
             } else {
                 self.play();

@@ -62,4 +62,18 @@ fn test_apply_dark_mint_theme_sets_expected_visuals_and_spacing() {
     assert_eq!(style.visuals.widgets.hovered.bg_fill, Palette::SURFACE_HOVER);
     assert_eq!(style.visuals.widgets.active.bg_fill, Palette::MINT_DIM);
     assert_eq!(style.spacing.item_spacing, egui::vec2(8.0, 8.0));
+
+    // Korean fallback font must be loaded lazily only when non-ASCII text is encountered.
+    let key = egui::Id::new("svp_korean_font_attempted");
+    assert_eq!(ctx.data(|d| d.get_temp::<bool>(key)), None);
+
+    ensure_korean_fallback_font(&ctx, "sample_video_4k.mp4");
+    assert_eq!(
+        ctx.data(|d| d.get_temp::<bool>(key)),
+        None,
+        "ASCII-only filenames must not trigger disk reads for system Korean fonts"
+    );
+
+    ensure_korean_fallback_font(&ctx, "한글_테스트.mp4");
+    assert_eq!(ctx.data(|d| d.get_temp::<bool>(key)), Some(true));
 }

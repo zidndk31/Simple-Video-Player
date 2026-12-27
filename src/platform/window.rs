@@ -195,6 +195,7 @@ struct Win32MonitorInfo {
 #[link(name = "user32")]
 extern "system" {
     fn GetActiveWindow() -> isize;
+    fn IsWindowVisible(hwnd: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
     fn EnumWindows(
         lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
@@ -235,7 +236,7 @@ pub fn win32_find_process_window() -> isize {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut win_pid);
         }
-        if win_pid != ctx.pid {
+        if win_pid != ctx.pid || unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
         let mut buf = [0_u16; 64];
@@ -252,7 +253,7 @@ pub fn win32_find_process_window() -> isize {
 
     let pid = std::process::id();
     let active = unsafe { GetActiveWindow() };
-    if active != 0 {
+    if active != 0 && unsafe { IsWindowVisible(active) } != 0 {
         let mut active_pid = 0_u32;
         unsafe {
             GetWindowThreadProcessId(active, &mut active_pid);
@@ -437,14 +438,36 @@ pub fn win32_apply_window_rect(hwnd: isize, rect: WinSavedFloatingRect, activate
 
 #[cfg(windows)]
 pub fn win32_restore_rect_for_drag(hwnd: isize, saved: WinSavedFloatingRect) {
+    const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
     let mut pt = Win32Point {
         x: saved.left + saved.width / 2,
         y: saved.top + 20,
     };
     let _ = unsafe { GetCursorPos(&mut pt) };
+
+    let (left, top) = {
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = Win32MonitorInfo {
+            cb_size: std::mem::size_of::<Win32MonitorInfo>() as u32,
+            rc_monitor: Win32Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: Win32Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+        };
+        if hmon != 0 && unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+            let work = info.rc_work;
+            let mon_w = (work.right - work.left).max(1) as f32;
+            let ratio = ((pt.x - work.left) as f32 / mon_w).clamp(0.15_f32, 0.85_f32);
+            let x = pt.x - (saved.width as f32 * ratio).round() as i32;
+            let max_x = (work.right - saved.width).max(work.left);
+            (x.clamp(work.left, max_x), (pt.y - 18).max(work.top))
+        } else {
+            (pt.x - saved.width / 2, pt.y - 18)
+        }
+    };
+
     let restored = WinSavedFloatingRect {
-        left: pt.x - saved.width / 2,
-        top: (pt.y - 18).max(saved.top.min(pt.y - 18)),
+        left,
+        top,
         width: saved.width,
         height: saved.height,
     };

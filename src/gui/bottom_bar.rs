@@ -40,12 +40,13 @@ impl VideoPlayerApp {
         let mut action_set_speed: Option<f64> = None;
         let mut action_toggle_fullscreen = false;
 
-        let pos_sec = current_pos.max(0.0) as u64;
+        // Match `format_time`'s rounding (`round() as u64`) so seek/media changes never stick on stale text.
+        let pos_sec = current_pos.max(0.0).round() as u64;
         if pos_sec != self.cached_pos_secs {
             self.cached_pos_secs = pos_sec;
             self.cached_pos_text = format_time(current_pos);
         }
-        let dur_sec = duration.max(0.0) as u64;
+        let dur_sec = duration.max(0.0).round() as u64;
         if dur_sec != self.cached_dur_secs {
             self.cached_dur_secs = dur_sec;
             self.cached_dur_text = format_time(duration);

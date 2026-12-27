@@ -60,7 +60,7 @@
 | :--- | :--- | :--- | :--- |
 | 진입점 | [src/main.rs](src/main.rs) | — | 앱 부트스트랩, 창 기본 크기/아이콘, Windows dGPU 심볼 |
 | **1. GUI** | [src/gui/mod.rs](src/gui/mod.rs) | [tests/gui/app_tests.rs](tests/gui/app_tests.rs) | `VideoPlayerApp` 상태, 비동기 FFmpeg 탐색/설치 폴링, 단축키, 파일 열기/드롭, 창 모드 전환 |
-| **1. GUI** | [src/gui/top_bar.rs](src/gui/top_bar.rs) | [tests/gui/app_tests.rs](tests/gui/app_tests.rs) | 44px 상단 타이틀 바, 드래그/최대화, 코덱 배지, `Loop`/`HW`/`Info`/`Open`, 창 버튼 |
+| **1. GUI** | [src/gui/top_bar.rs](src/gui/top_bar.rs) | [tests/gui/app_tests.rs](tests/gui/app_tests.rs) | 44px 상단 타이틀 바, 드래그/최대화, 코덱 배지, `Loop`/`HW`/`FSR`/`Info`/`Open`, 창 버튼 |
 | **1. GUI** | [src/gui/bottom_bar.rs](src/gui/bottom_bar.rs) | [tests/gui/app_tests.rs](tests/gui/app_tests.rs) | 92px 하단 컨트롤 바, 타임라인 스크러버, 재생/정지/±10s, 볼륨, 배속 스테퍼, 전체화면 버튼 |
 | **1. GUI** | [src/gui/viewport.rs](src/gui/viewport.rs) | [tests/gui/app_tests.rs](tests/gui/app_tests.rs) | 비디오 뷰포트, 빈 화면, FFmpeg 미감지/원클릭 설치 카드, 토스트/오버레이, 비율·픽셀 스냅 |
 | **1. GUI** | [src/gui/info_panel.rs](src/gui/info_panel.rs) | [tests/gui/app_tests.rs](tests/gui/app_tests.rs) | 276px 우측 미디어 정보 패널 및 단축키 안내 목록 |
@@ -72,7 +72,10 @@
 | **2. 영상 재생** | [src/playback/clock.rs](src/playback/clock.rs) | [tests/playback/engine_tests.rs](tests/playback/engine_tests.rs) | `SharedClock` A/V 동기화, `VideoFrame`, `FramePool`, `yuv420p_frame_len` |
 | **2. 영상 재생** | [src/playback/decoder.rs](src/playback/decoder.rs) | [tests/playback/engine_tests.rs](tests/playback/engine_tests.rs) | 비디오/오디오 디코더 스레드, `build_video_filter`, HW 폴백 감시(`stderr_indicates_hw_fallback`) |
 | **2. 영상 재생** | [src/playback/seek.rs](src/playback/seek.rs) | [tests/playback/engine_tests.rs](tests/playback/engine_tests.rs) | 키프레임 스냅 계산(`resolve_seek_target`) 및 `SEEK_COOLDOWN` |
-| **2. 영상 재생** | [src/playback/video_gl.rs](src/playback/video_gl.rs) | [tests/playback/video_gl_tests.rs](tests/playback/video_gl_tests.rs) | `YuvGlRenderer`, OpenGL 3-평면(`Y/U/V`) 업로드, YCbCr→sRGB·UV 회전 셰이더, GL 상태 복원 |
+| **2. 영상 재생** | [src/playback/video_gl.rs](src/playback/video_gl.rs) | [tests/playback/video_gl_tests.rs](tests/playback/video_gl_tests.rs) | `YuvGlRenderer`, OpenGL 3-평면(`Y/U/V`) 업로드, YCbCr→sRGB·UV 회전, FSR 연동, GL 상태 복원 |
+| **2. 영상 재생** | [src/playback/fsr.rs](src/playback/fsr.rs) | [tests/playback/fsr_tests.rs](tests/playback/fsr_tests.rs) | AMD FidelityFX FSR 1.0 (`EASU` + `RCAS`) 멀티패스 FBO 업스케일링 파이프라인 |
+| **2. 영상 재생** | [src/playback/gl_shaders.rs](src/playback/gl_shaders.rs) | [tests/playback/video_gl_tests.rs](tests/playback/video_gl_tests.rs) | YUV420P 및 FSR 1.0 (EASU/RCAS) 크로스플랫폼 GLSL 셰이더 소스 |
+| **2. 영상 재생** | [src/playback/yuv_color.rs](src/playback/yuv_color.rs) | [tests/playback/video_gl_tests.rs](tests/playback/video_gl_tests.rs) | `YuvColorParams` 색공간(BT.601/709/2020)·색범위 판별 및 90° 회전 삼각함수 |
 | **3. FFmpeg 연동** | [src/ffmpeg/mod.rs](src/ffmpeg/mod.rs) | [tests/ffmpeg/ffmpeg_tests.rs](tests/ffmpeg/ffmpeg_tests.rs) | `ffmpeg` 도메인 공개 API, `configure_hidden`, `binary_file_name`, `build_atempo_filter` |
 | **3. FFmpeg 연동** | [src/ffmpeg/discovery.rs](src/ffmpeg/discovery.rs) | [tests/ffmpeg/ffmpeg_tests.rs](tests/ffmpeg/ffmpeg_tests.rs) | `FfmpegTools::discover` 병렬 탐색, DXGI GPU 열거, HW 후보 정렬 및 벤더 필터링 |
 | **3-1. FFmpeg 다운** | [src/ffmpeg/download.rs](src/ffmpeg/download.rs) | [tests/ffmpeg/download_tests.rs](tests/ffmpeg/download_tests.rs) | **FFmpeg 자동 다운로드 전용** (`download_and_install_ffmpeg`: **기존 FFmpeg 감지 시 다운로드 즉시 스킵**, OS별 정적 빌드 URL, `curl`+압축 해제, 검증 및 `managed_ffmpeg_bin_dir` 원자적 설치) |
@@ -144,7 +147,7 @@
 - **다크 민트 팔레트 일관성**: 배경·표면·테두리·강조색은 하드코딩하지 않고 [src/gui/theme.rs](src/gui/theme.rs)의 `Palette::*` 상수를 사용한다. `Palette`에 정적 반투명 색상을 추가할 때는 `Color32::from_rgba_premultiplied`(`R, G, B <= A`)를 사용하며, 토스트·센터 플래시·드롭 오버레이처럼 실시간 페이드 알파가 변하는 드로잉에만 `from_rgba_unmultiplied`를 사용한다.
 - **상단 타이틀 바 (`44px`, [src/gui/top_bar.rs](src/gui/top_bar.rs))**:
   - 빈 영역 드래그로 창 이동, 더블클릭으로 최대화/복원 토글을 지원한다.
-  - 레이아웃 순서: `[로고 24px] [파일명/타이틀 (남은 가로 폭 전체 확장, 말줄임)] [해상도·코덱 배지 (24px 높이)] [Loop] [HW] [Info] [Open] | [− □ ×]`
+  - 레이아웃 순서: `[로고 24px] [파일명/타이틀 (남은 가로 폭 전체 확장, 말줄임)] [해상도·코덱 배지 (24px 높이)] [Loop] [HW] [FSR] [Info] [Open] | [− □ ×]`
   - 좁은 창이나 세로 모니터에서는 우측 컨트롤 배치 후 `ui.available_width() > 240.0`일 때만 코덱 배지(`4K`, `H264`, `AAC`)를 표시해 버튼 겹침을 방지한다.
 - **하단 컨트롤 바 (`92px`, [src/gui/bottom_bar.rs](src/gui/bottom_bar.rs)) 및 우측 정보 패널 (`276px`, [src/gui/info_panel.rs](src/gui/info_panel.rs))**:
   - 하단 바는 전체화면이거나 FFmpeg 탐색 실패 상태일 때 숨긴다.
@@ -175,7 +178,7 @@
   - `SharedClock`은 유성 재생 시 첫 오디오 청크가 `rodio::Sink`에 공급되는 시점에, 무음 영상 또는 오디오 장치 불가 시 첫 비디오 프레임 시점에 `anchor`를 고정한다.
   - 오디오 큐는 `sink.len() < 5`(약 `200ms`, 청크당 `2048` 프레임 ≈ `42.7ms`)로 짧게 유지해 일시정지·탐색 응답성을 확보한다.
   - 비디오 디코더는 클럭보다 `2.5` 프레임 이상 뒤처지면 늦은 프레임을 드롭하되, **최소 `100ms`마다 1프레임은 반드시 화면에 표시**(`last_presented`)해 고해상도 CPU 디코딩 중에도 화면이 멈추지 않게 한다.
-  - UI 스레드는 재생 중이거나 `pending_seek` 대기 중일 때만 `request_repaint_after(33ms)` 폴백 타이머를 걸고, 일시정지·유휴 상태에서는 연속 리페인트를 발생시키지 않는다.
+  - UI 스레드는 `pending_seek` 대기 중일 때 `20ms`, 일반 재생 중일 때는 디코더 프레임 도착 시 직접 `request_repaint()`가 호출되므로 `250ms` 저주기 폴백 타이머만 걸어 불필요한 중복 렌더링을 막고, 일시정지·유휴 상태에서는 연속 리페인트를 발생시키지 않는다.
 - **버퍼 재사용 및 할당 최소화**:
   - `VideoFrame` 버퍼는 `FramePool`(최대 4개 `Vec<u8>`) 및 디코더 내부 `spare_buf`를 통해 디코더 스레드와 GPU 업로더 사이에서 재사용하며, 해상도 변경 시 크기가 다른 버퍼는 자동 정리한다.
   - 재생 시간(`MM:SS` / `H:MM:SS`) 문자열은 정수 초가 바뀔 때만 포맷해 캐싱하고, HW 상태 툴팁은 `on_hover_ui`로 호버 시에만 조회한다.
@@ -212,5 +215,5 @@
 - 탐색(`←`/`→`, `<<`/`>>`, 타임라인 클릭/드래그), 배속(`0.3x`~`4.0x`), 반복 재생(`Loop`), 단일 인스턴스 재실행 포커스 및 파일 전달
 
 ### 8.3 GitHub Actions 릴리스 워크플로 주의사항 (필수)
-- [.github/workflows/release.yml](.github/workflows/release.yml)은 `v*` 태그 푸시(또는 `workflow_dispatch`) 시 `windows-latest`(x64 `.exe`)와 `macos-latest`(Apple Silicon `arm64` `.app` zip)에서 각각 `cargo test` → `cargo build --release`를 수행하고, 태그 푸시인 경우 통합 `release` 잡에서 두 아티팩트를 GitHub Release에 첨부한다. (macOS Intel x64는 빌드하지 않는다.)
+- [.github/workflows/release.yml](.github/workflows/release.yml)은 `v*` 태그 푸시(또는 `workflow_dispatch`) 시 `windows-latest`(x64 `.exe`)에서 `cargo test` → `cargo build --release`를 수행하고, 태그 푸시인 경우 `release` 잡에서 GitHub Release에 첨부한다. (macOS는 로컬 직접 빌드 가이드를 사용한다.)
 - **SHA-256 Git 저장소 주의**: 이 저장소는 SHA-256 객체 포맷(`git rev-parse --show-object-format` = `sha256`)을 사용하므로 `actions/checkout@v4`가 실패한다. 워크플로의 모든 빌드 잡에 있는 네이티브 `git clone --depth 1 --branch "${{ github.ref_name }}" ...` 단계를 **절대 `actions/checkout`으로 변경하지 않는다.**

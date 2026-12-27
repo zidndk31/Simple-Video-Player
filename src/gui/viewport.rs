@@ -30,8 +30,12 @@ impl VideoPlayerApp {
             self.show_toast(msg);
         }
 
-        if is_playing || has_pending_seek {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        if has_pending_seek {
+            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+        } else if is_playing {
+            // Video decoder calls `ctx.request_repaint()` on every decoded frame; keep only a slow
+            // fallback timer for timeline seconds and end-of-stream checks to avoid duplicate draws.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -86,27 +90,78 @@ impl VideoPlayerApp {
                     }
                 }
 
-                // Error banner overlay
+                // Error banner overlay (auto-expires after 8s while FFmpeg is ready; always dismissible)
+                let mut dismiss_error = false;
                 if let Some(err) = self.error_message.as_deref() {
-                    let banner = Rect::from_center_size(
-                        pos2(avail_rect.center().x, avail_rect.top() + 34.0),
-                        vec2((avail_rect.width() - 48.0).min(560.0), 40.0),
-                    );
-                    ui.painter()
-                        .rect_filled(banner, CornerRadius::same(10), Palette::ERROR_BG);
-                    ui.painter().rect_stroke(
-                        banner,
-                        CornerRadius::same(10),
-                        Stroke::new(1.0_f32, Palette::ERROR),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        banner.center(),
-                        Align2::CENTER_CENTER,
-                        err,
-                        FontId::proportional(12.5),
-                        Palette::ERROR,
-                    );
+                    let expired = ffmpeg_ok
+                        && self
+                            .error_shown_at
+                            .is_some_and(|t| t.elapsed().as_secs_f32() >= 8.0);
+                    if expired {
+                        dismiss_error = true;
+                    } else {
+                        let banner = Rect::from_center_size(
+                            pos2(avail_rect.center().x, avail_rect.top() + 34.0),
+                            vec2((avail_rect.width() - 48.0).min(560.0), 40.0),
+                        );
+                        ui.painter()
+                            .rect_filled(banner, CornerRadius::same(10), Palette::ERROR_BG);
+                        ui.painter().rect_stroke(
+                            banner,
+                            CornerRadius::same(10),
+                            Stroke::new(1.0_f32, Palette::ERROR),
+                            egui::StrokeKind::Inside,
+                        );
+                        let close_rect = Rect::from_center_size(
+                            pos2(banner.right() - 18.0, banner.center().y),
+                            vec2(22.0, 22.0),
+                        );
+                        let text_rect = Rect::from_min_max(
+                            pos2(banner.left() + 14.0, banner.top()),
+                            pos2(close_rect.left() - 6.0, banner.bottom()),
+                        );
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                            ui.centered_and_justified(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(err)
+                                            .size(12.5)
+                                            .color(Palette::ERROR),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                        let close_resp = ui.interact(
+                            close_rect,
+                            ui.id().with("error_banner_close"),
+                            Sense::click(),
+                        );
+                        if close_resp.hovered() {
+                            ui.painter().rect_filled(
+                                close_rect,
+                                CornerRadius::same(6),
+                                Palette::SURFACE_HOVER,
+                            );
+                        }
+                        icons::draw_win_close(
+                            ui.painter(),
+                            close_rect,
+                            if close_resp.hovered() {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::ERROR
+                            },
+                        );
+                        if close_resp.on_hover_text("Dismiss").clicked() {
+                            dismiss_error = true;
+                        } else if ffmpeg_ok && self.error_shown_at.is_some() {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                        }
+                    }
+                }
+                if dismiss_error {
+                    self.clear_error();
                 }
 
                 // Center play/pause flash badge

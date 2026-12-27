@@ -75,14 +75,14 @@ impl VideoPlayerApp {
                     vec2(win_btn_w, bar_rect.height()),
                 );
 
-                let close_resp = draw_window_button(ui, close_rect, true, |p, r, c| {
+                let close_resp = draw_window_button(ui, "win_close", close_rect, true, |p, r, c| {
                     icons::draw_win_close(p, r, c);
                 });
                 if close_resp.on_hover_text("Close").clicked() {
                     action_close = true;
                 }
 
-                let max_resp = draw_window_button(ui, max_rect, false, |p, r, c| {
+                let max_resp = draw_window_button(ui, "win_max", max_rect, false, |p, r, c| {
                     icons::draw_win_maximize(p, r, c, is_maximized);
                 });
                 if max_resp
@@ -92,7 +92,7 @@ impl VideoPlayerApp {
                     action_toggle_maximize = true;
                 }
 
-                let min_resp = draw_window_button(ui, min_rect, false, |p, r, c| {
+                let min_resp = draw_window_button(ui, "win_min", min_rect, false, |p, r, c| {
                     icons::draw_win_minimize(p, r, c);
                 });
                 if min_resp.on_hover_text("Minimize").clicked() {
@@ -151,7 +151,7 @@ impl VideoPlayerApp {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
                             let open_resp = draw_action_button(ui, "Open", true, ffmpeg_ok);
-                            if open_resp.on_hover_text("Open video file").clicked() {
+                            if ffmpeg_ok && open_resp.on_hover_text("Open video file").clicked() {
                                 action_open = true;
                             }
 
@@ -182,7 +182,7 @@ impl VideoPlayerApp {
                                     "FSR 1.0 Upscaling: Unavailable (using Bilinear)"
                                 }
                             };
-                            if fsr_resp.on_hover_text(fsr_tip).clicked() {
+                            if controls_enabled && fsr_resp.on_hover_text(fsr_tip).clicked() {
                                 action_toggle_fsr = true;
                             }
 
@@ -208,19 +208,20 @@ impl VideoPlayerApp {
                                     ui.label("Hardware Acceleration: Off (CPU)");
                                 }
                             });
-                            if hw_resp.clicked() {
+                            if controls_enabled && hw_resp.clicked() {
                                 action_toggle_hw = true;
                             }
 
                             let loop_resp =
                                 draw_toggle_pill(ui, "Loop", is_looping, controls_enabled);
-                            if loop_resp
-                                .on_hover_text(if is_looping {
-                                    "Loop Playback: On"
-                                } else {
-                                    "Loop Playback: Off"
-                                })
-                                .clicked()
+                            if controls_enabled
+                                && loop_resp
+                                    .on_hover_text(if is_looping {
+                                        "Loop Playback: On"
+                                    } else {
+                                        "Loop Playback: Off"
+                                    })
+                                    .clicked()
                             {
                                 action_toggle_loop = true;
                             }
@@ -269,6 +270,8 @@ impl VideoPlayerApp {
             if self.win_custom_maximized {
                 // Restore floating size under cursor when dragging out of custom-maximized state.
                 self.win_custom_maximized = false;
+                self.win_custom_max_rect = None;
+                self.win_custom_max_applied_at = None;
                 if let Some(saved) = self.win_saved_floating_rect {
                     win32_restore_rect_for_drag(self.win_hwnd, saved);
                 }

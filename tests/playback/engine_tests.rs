@@ -453,6 +453,23 @@ fn test_player_engine_e2e_coded_frame_seek_coalesce_loop_volume_and_hw_fallback(
     assert!(engine.is_playing());
     assert!(engine.position() < 0.3);
 
+    // Unknown-duration (0.0s) container reaching `ended == true` must restart from 0.0s on toggle_play_pause.
+    engine.set_looping(false);
+    engine.pause();
+    if let Ok(mut c) = engine.clock.lock() {
+        c.duration = 0.0;
+        c.reset_to(0.5, false);
+    }
+    if let Some(session) = engine.session.as_ref() {
+        session.ended.store(true, Ordering::Release);
+    }
+    thread::sleep(SEEK_COOLDOWN + Duration::from_millis(10));
+    engine.toggle_play_pause(ctx.clone());
+    assert!(
+        engine.is_playing() && engine.position() < 0.25,
+        "pressing Play after an ended unknown-duration session must restart from 0.0s"
+    );
+
     // Stop resets to 0.0s and pauses
     engine.stop(ctx);
     assert!(!engine.is_playing());

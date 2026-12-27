@@ -94,7 +94,8 @@ pub(super) fn draw_action_button(
     accent: bool,
     enabled: bool,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(80.0, 28.0), Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(80.0, 28.0), sense);
     let bg = if !enabled {
         Palette::SURFACE_ALT
     } else if accent && resp.hovered() {
@@ -125,18 +126,12 @@ pub(super) fn draw_action_button(
 
 pub(super) fn draw_window_button(
     ui: &mut egui::Ui,
+    id_salt: &'static str,
     rect: Rect,
     is_close: bool,
     draw_fn: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
-    let id = ui.id().with(if is_close {
-        "win_close"
-    } else {
-        // Distinguish minimize vs maximize by x position
-        let x_key = rect.left() as i32;
-        if x_key % 2 == 0 { "win_btn_a" } else { "win_btn_b" }
-    });
-    let resp = ui.interact(rect, id.with(rect.left() as i32), Sense::click());
+    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
     if resp.hovered() {
         let bg = if is_close {
             Palette::CLOSE_HOVER
@@ -171,7 +166,8 @@ pub(super) fn draw_toggle_pill(
     let pad_x = 8.0_f32;
     let gap = 6.0_f32;
     let total_w = pad_x * 2.0 + galley.size().x + gap + switch_w;
-    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 26.0), sense);
 
     let bg = if !enabled {
         Palette::SURFACE_ALT

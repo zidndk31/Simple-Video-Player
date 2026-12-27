@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use theme::Palette;
+use theme::{ensure_korean_fallback_font, Palette};
 
 pub(super) const SPEED_MIN: f64 = 0.3;
 pub(super) const SPEED_MAX: f64 = 4.0;
@@ -62,6 +62,10 @@ pub struct VideoPlayerApp {
     #[cfg(windows)]
     win_custom_maximized: bool,
     #[cfg(windows)]
+    win_custom_max_rect: Option<WinSavedFloatingRect>,
+    #[cfg(windows)]
+    win_custom_max_applied_at: Option<Instant>,
+    #[cfg(windows)]
     win_custom_fullscreen: bool,
     #[cfg(windows)]
     win_saved_floating_rect: Option<WinSavedFloatingRect>,
@@ -69,6 +73,7 @@ pub struct VideoPlayerApp {
     seek_preview_secs: f64,
 
     error_message: Option<String>,
+    error_shown_at: Option<Instant>,
     toast_text: Option<(String, Instant)>,
     center_flash: Option<(bool, Instant)>, // (is_playing, timestamp)
     pending_initial_file: Option<PathBuf>,
@@ -153,12 +158,17 @@ impl VideoPlayerApp {
             #[cfg(windows)]
             win_custom_maximized: false,
             #[cfg(windows)]
+            win_custom_max_rect: None,
+            #[cfg(windows)]
+            win_custom_max_applied_at: None,
+            #[cfg(windows)]
             win_custom_fullscreen: false,
             #[cfg(windows)]
             win_saved_floating_rect: None,
             dragging_seek: false,
             seek_preview_secs: 0.0,
             error_message: None,
+            error_shown_at: None,
             toast_text: None,
             center_flash: None,
             pending_initial_file: initial_file,
@@ -178,16 +188,26 @@ impl VideoPlayerApp {
             self.discovering_ffmpeg = None;
             if let Some(tools) = found {
                 self.engine = Some(PlayerEngine::new(tools));
-                self.error_message = None;
+                self.clear_error();
             }
         }
+    }
+
+    pub(super) fn set_error(&mut self, msg: impl Into<String>) {
+        self.error_message = Some(msg.into());
+        self.error_shown_at = Some(Instant::now());
+    }
+
+    pub(super) fn clear_error(&mut self) {
+        self.error_message = None;
+        self.error_shown_at = None;
     }
 
     pub(super) fn start_ffmpeg_download(&mut self, ctx: &egui::Context) {
         if self.ffmpeg_installer.is_some() || self.engine.is_some() {
             return;
         }
-        self.error_message = None;
+        self.clear_error();
         self.ffmpeg_installer = Some(spawn_ffmpeg_install(ctx.clone()));
         ctx.request_repaint();
     }
@@ -212,11 +232,11 @@ impl VideoPlayerApp {
             match outcome {
                 Ok(tools) => {
                     self.engine = Some(PlayerEngine::new(tools));
-                    self.error_message = None;
+                    self.clear_error();
                     self.show_toast("FFmpeg installed and ready");
                 }
                 Err(err) => {
-                    self.error_message = Some(err);
+                    self.set_error(err);
                 }
             }
         }
@@ -245,12 +265,11 @@ impl VideoPlayerApp {
         }
         if let Some(tools) = FfmpegTools::discover() {
             self.engine = Some(PlayerEngine::new(tools));
-            self.error_message = None;
+            self.clear_error();
             self.show_toast("FFmpeg detected");
         } else {
-            self.error_message = Some(
-                "FFmpeg / FFprobe not found. Click Download FFmpeg or install it manually."
-                    .to_string(),
+            self.set_error(
+                "FFmpeg / FFprobe not found. Click Download FFmpeg or install it manually.",
             );
         }
         ctx.request_repaint();
@@ -340,6 +359,8 @@ impl VideoPlayerApp {
             if self.win_hwnd != 0 {
                 if self.win_custom_maximized {
                     self.win_custom_maximized = false;
+                    self.win_custom_max_rect = None;
+                    self.win_custom_max_applied_at = None;
                     if let Some(saved) = self.win_saved_floating_rect {
                         win32_apply_window_rect(self.win_hwnd, saved, false);
                     }
@@ -353,6 +374,8 @@ impl VideoPlayerApp {
                         }
                         if let Some(work_bounds) = win32_monitor_bounds(self.win_hwnd, false) {
                             self.win_custom_maximized = true;
+                            self.win_custom_max_rect = Some(work_bounds);
+                            self.win_custom_max_applied_at = Some(Instant::now());
                             win32_apply_window_rect(self.win_hwnd, work_bounds, false);
                         } else {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
@@ -373,16 +396,16 @@ impl VideoPlayerApp {
             self.pending_initial_file = Some(path.to_path_buf());
             return;
         }
-        let Some(engine) = self.engine.as_mut() else {
-            self.error_message = Some(
-                "FFmpeg is required to open videos. Install FFmpeg and click Retry.".to_string(),
-            );
+        let Some(tools) = self.engine.as_ref().map(|e| e.tools().clone()) else {
+            self.set_error("FFmpeg is required to open videos. Install FFmpeg and click Retry.");
             return;
         };
 
-        match probe_media(engine.tools(), path) {
+        ensure_korean_fallback_font(ctx, &path.to_string_lossy());
+        match probe_media(&tools, path) {
             Ok(info) => {
-                self.error_message = None;
+                self.clear_error();
+                ensure_korean_fallback_font(ctx, &info.file_name);
                 self.media_rotation_quarters = info.rotation_quarters % 4;
                 self.user_rotation_quarters = 0;
                 if let Ok(mut renderer) = self.yuv_renderer.lock() {
@@ -401,7 +424,9 @@ impl VideoPlayerApp {
                 self.coded_video_size = Vec2::new(cw.max(1) as f32, ch.max(1) as f32);
                 self.dragging_seek = false;
                 let file_name = info.file_name.clone();
-                engine.load(info, ctx.clone());
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.load(info, ctx.clone());
+                }
                 self.center_flash = Some((true, Instant::now()));
                 self.show_toast(format!("Playing {file_name}"));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
@@ -409,7 +434,8 @@ impl VideoPlayerApp {
                 )));
             }
             Err(err) => {
-                self.error_message = Some(err);
+                ensure_korean_fallback_font(ctx, &err);
+                self.set_error(err);
             }
         }
     }
@@ -428,6 +454,8 @@ impl VideoPlayerApp {
                 }
                 if was_os_max {
                     self.win_custom_maximized = false;
+                    self.win_custom_max_rect = None;
+                    self.win_custom_max_applied_at = None;
                     self.pending_enter_fullscreen = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                     ctx.request_repaint();
@@ -435,6 +463,8 @@ impl VideoPlayerApp {
                 }
                 if let Some(fs_bounds) = win32_monitor_bounds(self.win_hwnd, true) {
                     self.win_custom_maximized = false;
+                    self.win_custom_max_rect = None;
+                    self.win_custom_max_applied_at = None;
                     self.win_custom_fullscreen = true;
                     self.is_fullscreen = true;
                     win32_apply_window_rect(self.win_hwnd, fs_bounds, true);
@@ -449,6 +479,8 @@ impl VideoPlayerApp {
                     self.restore_maximized_after_fullscreen = false;
                     if let Some(work_bounds) = win32_monitor_bounds(self.win_hwnd, false) {
                         self.win_custom_maximized = true;
+                        self.win_custom_max_rect = Some(work_bounds);
+                        self.win_custom_max_applied_at = Some(Instant::now());
                         win32_apply_window_rect(self.win_hwnd, work_bounds, false);
                     } else if let Some(saved) = self.win_saved_floating_rect {
                         win32_apply_window_rect(self.win_hwnd, saved, false);
@@ -512,6 +544,30 @@ impl VideoPlayerApp {
         if self.win_custom_fullscreen {
             self.is_fullscreen = true;
             return;
+        }
+
+        // If the user snapped or resized the window externally via Windows shortcuts (Win+Arrows),
+        // release `win_custom_maximized` so floating borders and 6px edge resizing resume cleanly.
+        #[cfg(windows)]
+        if self.win_custom_maximized && self.win_hwnd != 0 {
+            let settled = self
+                .win_custom_max_applied_at
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250));
+            if settled {
+                if let (Some(expected), Some(actual)) =
+                    (self.win_custom_max_rect, win32_get_window_rect(self.win_hwnd))
+                {
+                    let drifted = (actual.left - expected.left).abs() > 8
+                        || (actual.top - expected.top).abs() > 8
+                        || (actual.width - expected.width).abs() > 8
+                        || (actual.height - expected.height).abs() > 8;
+                    if drifted {
+                        self.win_custom_maximized = false;
+                        self.win_custom_max_rect = None;
+                        self.win_custom_max_applied_at = None;
+                    }
+                }
+            }
         }
 
         if let Some(os_fs) = ctx.input(|i| i.viewport().fullscreen) {

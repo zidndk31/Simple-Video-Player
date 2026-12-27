@@ -107,7 +107,6 @@ pub fn apply_dark_mint_theme(ctx: &egui::Context) {
     style.animation_time = 0.12;
 
     ctx.set_style(style);
-    install_korean_fallback_font(ctx);
 }
 
 fn korean_font_candidates() -> &'static [&'static str] {
@@ -120,24 +119,42 @@ fn korean_font_candidates() -> &'static [&'static str] {
     }
     #[cfg(target_os = "macos")]
     {
+        // Prefer compact single-face TTF (~10 MB) over the huge ~180 MB AppleSDGothicNeo.ttc collection.
         &[
-            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
             "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
             "/Library/Fonts/NanumGothic.ttf",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
         ]
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         &[
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         ]
     }
 }
 
-fn install_korean_fallback_font(ctx: &egui::Context) {
+/// Lazily install a system Korean fallback font the first time non-ASCII text (such as Korean
+/// filenames) needs to be rendered, avoiding 15-180 MB cold-start I/O & RAM overhead otherwise.
+pub fn ensure_korean_fallback_font(ctx: &egui::Context, text: &str) {
+    if !text.bytes().any(|b| b >= 0x80) {
+        return;
+    }
+    let key = egui::Id::new("svp_korean_font_attempted");
+    let already_attempted = ctx.data_mut(|d| {
+        let prev = d.get_temp::<bool>(key).unwrap_or(false);
+        if !prev {
+            d.insert_temp(key, true);
+        }
+        prev
+    });
+    if already_attempted {
+        return;
+    }
+
     let Some(bytes) = korean_font_candidates()
         .iter()
         .find_map(|path| std::fs::read(path).ok())

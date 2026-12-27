@@ -467,4 +467,23 @@ fn test_ffmpeg_missing_and_auto_install_ui_lifecycle() {
         .toast_text
         .as_ref()
         .is_some_and(|(msg, _)| msg.contains("FSR 1.0: Off")));
+
+    // 6. Error banner auto-expires after 8s once FFmpeg is ready, and rounded time cache stays in sync.
+    app.error_message = Some("Unsupported test file".to_string());
+    app.error_shown_at = Some(Instant::now() - std::time::Duration::from_secs(9));
+    let _ = ctx.run(make_raw_input(vec2(1120.0, 700.0), Vec::new()), |c| {
+        app.run_ui_frame(c);
+    });
+    assert!(
+        app.error_message.is_none(),
+        "stale error banner should auto-expire once FFmpeg is ready"
+    );
+
+    // Rounding cache sync: 59.8s ("01:00") followed by 59.1s ("00:59") must update cached text.
+    app.cached_pos_secs = 59.8_f64.round() as u64;
+    app.cached_pos_text = crate::platform::format::format_time(59.8);
+    assert_eq!(app.cached_pos_text, "01:00");
+    let next_sec = 59.1_f64.round() as u64;
+    assert_ne!(next_sec, app.cached_pos_secs);
+    assert_eq!(crate::platform::format::format_time(59.1), "00:59");
 }

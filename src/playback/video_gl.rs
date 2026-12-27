@@ -164,6 +164,13 @@ impl YuvGlRenderer {
         let vp = [vp_px.left_px, vp_px.from_bottom_px, vp_px.width_px, vp_px.height_px];
         let clip = [clip_px.left_px, clip_px.from_bottom_px, clip_px.width_px, clip_px.height_px];
 
+        if !self.fsr_enabled {
+            // Release offscreen 4K FBO textures (~66 MB VRAM) promptly once FSR is turned off.
+            if let Some(fsr) = self.fsr_pipeline.take() {
+                unsafe { fsr.destroy(gl); }
+            }
+        }
+
         let mut rendered_with_fsr = false;
         if self.fsr_enabled && !self.fsr_init_failed {
             if self.fsr_pipeline.is_none() {
