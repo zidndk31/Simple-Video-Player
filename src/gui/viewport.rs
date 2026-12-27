@@ -7,7 +7,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect
 impl VideoPlayerApp {
     pub(super) fn pull_latest_frame(&mut self, ctx: &egui::Context) {
         let mut hw_toast: Option<String> = None;
-        let (is_playing, has_pending_seek, fps, speed) = {
+        let (is_playing, has_pending_seek) = {
             let Some(engine) = self.engine.as_mut() else {
                 return;
             };
@@ -23,29 +23,14 @@ impl VideoPlayerApp {
                     renderer.queue_frame(frame, pool);
                 }
             }
-            let fps = engine.media().map(|m| m.fps).unwrap_or(24.0);
-            (
-                engine.is_playing(),
-                engine.has_pending_seek(),
-                fps,
-                engine.speed(),
-            )
-        };
-
-        let needs_continuous_blend = if let Ok(mut renderer) = self.yuv_renderer.lock() {
-            renderer.set_playback_state(is_playing, fps, speed);
-            renderer.needs_continuous_repaint()
-        } else {
-            false
+            (engine.is_playing(), engine.has_pending_seek())
         };
 
         if let Some(msg) = hw_toast {
             self.show_toast(msg);
         }
 
-        if needs_continuous_blend {
-            ctx.request_repaint();
-        } else if is_playing || has_pending_seek {
+        if is_playing || has_pending_seek {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }

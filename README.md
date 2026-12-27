@@ -4,7 +4,6 @@ Rust와 [`egui` (`eframe`)](https://github.com/emilk/egui)로 만든 가벼운 �
 외부 FFmpeg 라이브러리를 앱에 링크하지 않고 시스템의 `ffmpeg` / `ffprobe` CLI를 호출하므로 빌드가 간단하고 H.264, H.265(HEVC), AV1, AAC 등 다양한 코덱(`mp4`, `mkv`, `mov`, `avi`, `webm`, `m4v`)을 폭넓게 재생할 수 있습니다.
 
 - **업스케일링 (`FSR` 토글)**: OpenGL 셰이더 기반 **AMD FidelityFX FSR 1.0 (EASU + RCAS)** (확대 시 EASU + RCAS, 원본·축소 시 RCAS 샤프닝, OFF 시 Bilinear)
-- **프레임 보간 (`프레임보간` 토글)**: **Windows / macOS / Linux 공통** OpenGL 셰이더 기반 **시간축 선형(Linear) 프레임 블렌딩** (장면 전환 감지로 컷 잔상 방지, 별도 드라이버 등록 불필요, `Info` 패널에서 실시간 `Render FPS` 확인 가능)
 
 ---
 
@@ -214,7 +213,6 @@ cp -R "${APP_DIR}" "/Applications/"
 - **Finder 실행 시 FFmpeg 탐색 경로**: GUI로 `.app`을 실행해 셸 `PATH`가 적용되지 않더라도 `실행 파일 폴더(또는 bin/)` → `앱 자동 설치 폴더` → `/opt/homebrew/bin` · `/usr/local/bin` · `/opt/local/bin` 순으로 자동 탐색합니다.
 - **macOS 재생 기능 안내**:
   - 상단 **`HW`** 토글: `videotoolbox` 하드웨어 디코딩 사용
-  - 하단 **`프레임보간`** 토글: OpenGL 셰이더 **시간축 선형(Linear) 프레임 블렌딩** 사용 (장면 전환 감지 포함)
 
 ---
 

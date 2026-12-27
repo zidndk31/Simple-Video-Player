@@ -467,39 +467,4 @@ fn test_ffmpeg_missing_and_auto_install_ui_lifecycle() {
         .toast_text
         .as_ref()
         .is_some_and(|(msg, _)| msg.contains("FSR 1.0: Off")));
-
-    // 6. Bottom bar `프레임보간` toggle uses cross-platform OpenGL Linear blending on all OSes.
-    assert!(!app.frame_interpolation_enabled);
-    assert_eq!(
-        app.frame_interpolation_status(),
-        crate::playback::InterpolationStatus::Off
-    );
-    assert_eq!(app.render_fps(), 0.0);
-
-    app.toggle_frame_interpolation(&ctx);
-    assert!(app.frame_interpolation_enabled);
-    assert!(app.yuv_renderer.lock().unwrap().is_frame_blend_enabled());
-    assert_eq!(
-        app.frame_interpolation_status(),
-        crate::playback::InterpolationStatus::Ready
-    );
-    assert!(app
-        .toast_text
-        .as_ref()
-        .is_some_and(|(msg, _)| msg.contains("OpenGL Linear")));
-
-    app.show_info = true;
-    for size in [vec2(1120.0, 700.0), vec2(560.0, 500.0), vec2(360.0, 360.0)] {
-        let _ = ctx.run(make_raw_input(size, Vec::new()), |c| {
-            app.run_ui_frame(c);
-        });
-    }
-
-    app.toggle_frame_interpolation(&ctx);
-    assert!(!app.frame_interpolation_enabled);
-    assert_eq!(
-        app.frame_interpolation_status(),
-        crate::playback::InterpolationStatus::Off
-    );
-    assert!(!app.yuv_renderer.lock().unwrap().is_frame_blend_enabled());
 }

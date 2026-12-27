@@ -1,11 +1,5 @@
 use super::clock::{release_frame_buffer, FramePool, VideoFrame};
-use super::frame_blend::{
-    detect_scene_cut, extract_luma_thumb, should_record_render_fps, FrameBlendState,
-    InterpolationStatus, RenderFpsMeter, SCENE_THUMB_LEN,
-};
-use super::fsr::{
-    bind_fs_quad_attribs, link_program, rotated_dimensions, FsrPipeline, FsrStatus,
-};
+use super::fsr::{bind_fs_quad_attribs, link_program, rotated_dimensions, FsrPipeline, FsrStatus};
 use super::gl_shaders::{FRAG_SHADER, VERT_SHADER};
 pub use super::yuv_color::{rotation_quarters_cos_sin, YuvColorParams};
 use crate::ffmpeg::MediaInfo;
@@ -13,15 +7,6 @@ use eframe::egui;
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-
-#[derive(Clone, Copy)]
-struct YuvPlaneSet {
-    tex_y: glow::Texture,
-    tex_u: glow::Texture,
-    tex_v: glow::Texture,
-    allocated_size: [u32; 2],
-}
 
 struct GlResources {
     program: glow::Program,
@@ -30,19 +15,19 @@ struct GlResources {
     a_pos: u32,
     a_uv: u32,
     u_rot_cs: Option<glow::UniformLocation>,
-    u_blend_alpha: Option<glow::UniformLocation>,
     u_yuv_scale: Option<glow::UniformLocation>,
     u_chroma_coeffs: Option<glow::UniformLocation>,
-    planes: [YuvPlaneSet; 2],
-    curr_slot: usize,
+    tex_y: glow::Texture,
+    tex_u: glow::Texture,
+    tex_v: glow::Texture,
+    allocated_size: [u32; 2],
     use_r8: bool,
     uploaded_color: Option<YuvColorParams>,
     uploaded_rot_quarters: Option<u8>,
-    uploaded_blend_alpha: Option<f32>,
 }
 
 /// GPU-accelerated planar `yuv420p` video renderer backed by three single-channel OpenGL textures,
-/// with optional temporal linear frame blending and AMD FidelityFX FSR 1.0.
+/// with optional AMD FidelityFX FSR 1.0 (EASU + RCAS) upscaling.
 pub struct YuvGlRenderer {
     gl_res: Option<GlResources>,
     init_failed: bool,
@@ -50,10 +35,6 @@ pub struct YuvGlRenderer {
     fsr_init_failed: bool,
     fsr_enabled: bool,
     fsr_status: FsrStatus,
-    interpolation_status: InterpolationStatus,
-    fps_meter: RenderFpsMeter,
-    frame_blend: FrameBlendState,
-    last_luma_thumb: Option<[u8; SCENE_THUMB_LEN]>,
     pending_frame: Option<(VideoFrame, Option<FramePool>)>,
     has_uploaded_frame: bool,
     frame_size: [u32; 2],
@@ -70,10 +51,6 @@ impl YuvGlRenderer {
             fsr_init_failed: false,
             fsr_enabled: false,
             fsr_status: FsrStatus::Off,
-            interpolation_status: InterpolationStatus::Off,
-            fps_meter: RenderFpsMeter::new(),
-            frame_blend: FrameBlendState::new(),
-            last_luma_thumb: None,
             pending_frame: None,
             has_uploaded_frame: false,
             frame_size: [0, 0],
@@ -86,22 +63,6 @@ impl YuvGlRenderer {
         Arc::new(Mutex::new(renderer))
     }
 
-    fn enabled_interp_idle_status(&self) -> InterpolationStatus {
-        if self.frame_blend.is_enabled() {
-            InterpolationStatus::Ready
-        } else {
-            InterpolationStatus::Off
-        }
-    }
-
-    fn update_interp_status_after_upload(&mut self, continuous: bool) {
-        if !self.frame_blend.is_enabled() {
-            self.interpolation_status = InterpolationStatus::Off;
-        } else if continuous {
-            self.interpolation_status = InterpolationStatus::Active;
-        }
-    }
-
     /// Reset displayed frame state when opening a new media file and update its YCbCr color matrix.
     pub fn reset_for_media(&mut self, info: &MediaInfo) {
         if let Some((old, Some(pool))) = self.pending_frame.take() {
@@ -109,10 +70,6 @@ impl YuvGlRenderer {
         }
         self.pending_frame = None;
         self.has_uploaded_frame = false;
-        self.frame_blend.reset();
-        self.last_luma_thumb = None;
-        self.fps_meter.reset();
-        self.interpolation_status = self.enabled_interp_idle_status();
         let cw = if info.coded_width > 0 { info.coded_width } else { info.width };
         let ch = if info.coded_height > 0 { info.coded_height } else { info.height };
         self.frame_size = [cw, ch];
@@ -135,60 +92,6 @@ impl YuvGlRenderer {
                 fsr.mark_dirty();
             }
         }
-    }
-
-    /// Toggle OpenGL shader temporal linear frame blending.
-    pub fn set_frame_blend_enabled(&mut self, enabled: bool) {
-        let changed = self.frame_blend.set_enabled(enabled);
-        self.interpolation_status = self.enabled_interp_idle_status();
-        if changed {
-            self.last_luma_thumb = None;
-            if let Some(fsr) = self.fsr_pipeline.as_mut() {
-                fsr.mark_dirty();
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn is_frame_blend_enabled(&self) -> bool {
-        self.frame_blend.is_enabled()
-    }
-
-    pub fn interpolation_status(&self) -> InterpolationStatus {
-        self.interpolation_status
-    }
-
-    pub fn render_fps(&self) -> f32 {
-        self.fps_meter.current_fps(Instant::now())
-    }
-
-    /// Clear previous blend history (e.g. on seek or stop) so non-adjacent frames never blend.
-    pub fn invalidate_blend_history(&mut self) {
-        self.frame_blend.reset();
-        self.last_luma_thumb = None;
-        self.interpolation_status = self.enabled_interp_idle_status();
-        if let Some(fsr) = self.fsr_pipeline.as_mut() {
-            fsr.mark_dirty();
-        }
-    }
-
-    /// Sync playback state and nominal frame cadence for accurate frame interpolation.
-    pub fn set_playback_state(&mut self, is_playing: bool, fps: f64, speed: f64) {
-        if self.frame_blend.set_playback_state(is_playing, fps, speed) {
-            if let Some(fsr) = self.fsr_pipeline.as_mut() {
-                fsr.mark_dirty();
-            }
-        }
-        if !is_playing {
-            self.last_luma_thumb = None;
-            self.fps_meter.reset();
-            self.interpolation_status = self.enabled_interp_idle_status();
-        }
-    }
-
-    /// True while frame interpolation is active during playback and requires display-rate repaints.
-    pub fn needs_continuous_repaint(&self) -> bool {
-        self.has_frame() && self.frame_blend.needs_continuous_repaint()
     }
 
     /// Toggle AMD FidelityFX FSR 1.0 (EASU + RCAS) upscaling.
@@ -233,35 +136,10 @@ impl YuvGlRenderer {
             return;
         }
 
-        let now = Instant::now();
-        let mut uploaded_new_frame = false;
         if let Some((frame, pool)) = self.pending_frame.take() {
-            let next_thumb = if self.frame_blend.is_enabled() {
-                extract_luma_thumb(&frame.data, frame.width, frame.height)
-            } else {
-                None
-            };
-            let scene_cut = match (self.last_luma_thumb.as_ref(), next_thumb.as_ref()) {
-                (Some(prev), Some(curr)) => detect_scene_cut(prev, curr),
-                _ => false,
-            };
-            self.last_luma_thumb = next_thumb;
-
             if let Some(res) = self.gl_res.as_mut() {
-                let same_dims =
-                    res.planes[res.curr_slot].allocated_size == [frame.width, frame.height];
-                let continuous = self.frame_blend.on_frame_upload(
-                    now,
-                    same_dims && !scene_cut,
-                    self.has_uploaded_frame,
-                );
-                if continuous {
-                    res.curr_slot = 1 - res.curr_slot;
-                }
                 unsafe { upload_yuv_planes(gl, res, &frame); }
                 self.has_uploaded_frame = true;
-                uploaded_new_frame = true;
-                self.update_interp_status_after_upload(continuous);
                 if let Some(fsr) = self.fsr_pipeline.as_mut() {
                     fsr.mark_dirty();
                 }
@@ -283,14 +161,6 @@ impl YuvGlRenderer {
 
         let rot_q = self.rotation_quarters % 4;
         let color_params = self.color_params;
-        let (blend_alpha, alpha_changed) = self.frame_blend.sample_alpha(now);
-        let use_prev_slot = blend_alpha < 0.999 && self.frame_blend.has_prev_frame();
-        if alpha_changed {
-            if let Some(fsr) = self.fsr_pipeline.as_mut() {
-                fsr.mark_dirty();
-            }
-        }
-
         let vp = [vp_px.left_px, vp_px.from_bottom_px, vp_px.width_px, vp_px.height_px];
         let clip = [clip_px.left_px, clip_px.from_bottom_px, clip_px.width_px, clip_px.height_px];
 
@@ -306,11 +176,10 @@ impl YuvGlRenderer {
                 }
             }
             if let (Some(fsr), Some(res)) = (self.fsr_pipeline.as_mut(), self.gl_res.as_mut()) {
-                let cur_size = res.planes[res.curr_slot].allocated_size;
-                let src_size = rotated_dimensions(cur_size[0], cur_size[1], rot_q);
+                let src_size = rotated_dimensions(res.allocated_size[0], res.allocated_size[1], rot_q);
                 match unsafe {
                     fsr.render(gl, src_size, vp, clip, |gl| {
-                        draw_yuv_quad(gl, res, rot_q, color_params, blend_alpha, use_prev_slot);
+                        draw_yuv_quad(gl, res, rot_q, color_params);
                     })
                 } {
                     Ok(status) => {
@@ -336,26 +205,15 @@ impl YuvGlRenderer {
                 gl.disable(glow::BLEND);
                 gl.disable(glow::DEPTH_TEST);
                 gl.disable(glow::CULL_FACE);
-                draw_yuv_quad(gl, res, rot_q, color_params, blend_alpha, use_prev_slot);
+                draw_yuv_quad(gl, res, rot_q, color_params);
             }
 
             // Restore GL state expected by subsequent `egui_glow` primitives (overlays, toasts, borders).
-            for unit in [
-                glow::TEXTURE5, glow::TEXTURE4, glow::TEXTURE3,
-                glow::TEXTURE2, glow::TEXTURE1, glow::TEXTURE0,
-            ] {
+            for unit in [glow::TEXTURE2, glow::TEXTURE1, glow::TEXTURE0] {
                 gl.active_texture(unit);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
             gl.enable(glow::BLEND);
-        }
-
-        if should_record_render_fps(
-            uploaded_new_frame,
-            self.frame_blend.has_prev_frame(),
-            alpha_changed,
-        ) {
-            self.fps_meter.record_present(now);
         }
     }
 
@@ -365,11 +223,9 @@ impl YuvGlRenderer {
         }
         if let Some(res) = self.gl_res.take() {
             unsafe {
-                for set in res.planes {
-                    gl.delete_texture(set.tex_y);
-                    gl.delete_texture(set.tex_u);
-                    gl.delete_texture(set.tex_v);
-                }
+                gl.delete_texture(res.tex_y);
+                gl.delete_texture(res.tex_u);
+                gl.delete_texture(res.tex_v);
                 gl.delete_buffer(res.vbo);
                 if let Some(vao) = res.vao {
                     gl.delete_vertex_array(vao);
@@ -420,8 +276,6 @@ unsafe fn draw_yuv_quad(
     res: &mut GlResources,
     rot_q: u8,
     color_params: YuvColorParams,
-    blend_alpha: f32,
-    use_prev_slot: bool,
 ) {
     unsafe {
         gl.use_program(Some(res.program));
@@ -438,27 +292,15 @@ unsafe fn draw_yuv_quad(
             gl.uniform_4_f32(res.u_chroma_coeffs.as_ref(), c[0], c[1], c[2], c[3]);
             res.uploaded_color = Some(color_params);
         }
-        if res.uploaded_blend_alpha.is_none_or(|p| (p - blend_alpha).abs() > 1e-4) {
-            gl.uniform_1_f32(res.u_blend_alpha.as_ref(), blend_alpha);
-            res.uploaded_blend_alpha = Some(blend_alpha);
+
+        for (unit, tex) in [
+            (glow::TEXTURE0, res.tex_y),
+            (glow::TEXTURE1, res.tex_u),
+            (glow::TEXTURE2, res.tex_v),
+        ] {
+            gl.active_texture(unit);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         }
-
-        let curr = res.planes[res.curr_slot];
-        // Bind complete fallback textures so OpenGL Core profiles never sample incomplete units.
-        let prev = if use_prev_slot { res.planes[1 - res.curr_slot] } else { curr };
-
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(curr.tex_y));
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, Some(curr.tex_u));
-        gl.active_texture(glow::TEXTURE2);
-        gl.bind_texture(glow::TEXTURE_2D, Some(curr.tex_v));
-        gl.active_texture(glow::TEXTURE3);
-        gl.bind_texture(glow::TEXTURE_2D, Some(prev.tex_y));
-        gl.active_texture(glow::TEXTURE4);
-        gl.bind_texture(glow::TEXTURE_2D, Some(prev.tex_u));
-        gl.active_texture(glow::TEXTURE5);
-        gl.bind_texture(glow::TEXTURE_2D, Some(prev.tex_v));
 
         if let Some(vao) = res.vao {
             gl.bind_vertex_array(Some(vao));
@@ -472,15 +314,6 @@ unsafe fn draw_yuv_quad(
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }
     }
-}
-
-unsafe fn create_plane_set(gl: &glow::Context) -> Result<YuvPlaneSet, String> {
-    Ok(YuvPlaneSet {
-        tex_y: unsafe { create_plane_texture(gl)? },
-        tex_u: unsafe { create_plane_texture(gl)? },
-        tex_v: unsafe { create_plane_texture(gl)? },
-        allocated_size: [0, 0],
-    })
 }
 
 unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
@@ -511,31 +344,27 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
         }
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
 
-        let planes = [create_plane_set(gl)?, create_plane_set(gl)?];
-        let u_blend_alpha = gl.get_uniform_location(program, "u_blend_alpha");
+        let tex_y = create_plane_texture(gl)?;
+        let tex_u = create_plane_texture(gl)?;
+        let tex_v = create_plane_texture(gl)?;
         let u_rot_cs = gl.get_uniform_location(program, "u_rot_cs");
         let u_yuv_scale = gl.get_uniform_location(program, "u_yuv_scale");
         let u_chroma_coeffs = gl.get_uniform_location(program, "u_chroma_coeffs");
 
         // Sampler unit bindings never change across frames, so bind them once at init.
         gl.use_program(Some(program));
-        for (name, unit) in [
-            ("u_tex_y", 0), ("u_tex_u", 1), ("u_tex_v", 2),
-            ("u_prev_tex_y", 3), ("u_prev_tex_u", 4), ("u_prev_tex_v", 5),
-        ] {
+        for (name, unit) in [("u_tex_y", 0), ("u_tex_u", 1), ("u_tex_v", 2)] {
             gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit);
         }
-        gl.uniform_1_f32(u_blend_alpha.as_ref(), 1.0);
         gl.uniform_2_f32(u_rot_cs.as_ref(), 1.0, 0.0);
         gl.use_program(None);
 
         Ok(GlResources {
             program, vao, vbo, a_pos, a_uv,
-            u_rot_cs, u_blend_alpha, u_yuv_scale, u_chroma_coeffs,
-            planes, curr_slot: 0, use_r8: is_new,
+            u_rot_cs, u_yuv_scale, u_chroma_coeffs,
+            tex_y, tex_u, tex_v, allocated_size: [0, 0], use_r8: is_new,
             uploaded_color: None,
             uploaded_rot_quarters: Some(0),
-            uploaded_blend_alpha: Some(1.0),
         })
     }
 }
@@ -570,8 +399,7 @@ unsafe fn upload_yuv_planes(gl: &glow::Context, res: &mut GlResources, frame: &V
     } else {
         (glow::LUMINANCE as i32, glow::LUMINANCE)
     };
-    let target = &mut res.planes[res.curr_slot];
-    let reallocate = target.allocated_size != [frame.width, frame.height];
+    let reallocate = res.allocated_size != [frame.width, frame.height];
 
     unsafe {
         gl.active_texture(glow::TEXTURE0);
@@ -579,12 +407,12 @@ unsafe fn upload_yuv_planes(gl: &glow::Context, res: &mut GlResources, frame: &V
         if res.use_r8 {
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
         }
-        upload_single_plane(gl, target.tex_y, w as i32, h as i32, internal_fmt, pixel_fmt, &frame.data[..y_len], reallocate);
-        upload_single_plane(gl, target.tex_u, cw as i32, ch as i32, internal_fmt, pixel_fmt, &frame.data[y_len..y_len + uv_len], reallocate);
-        upload_single_plane(gl, target.tex_v, cw as i32, ch as i32, internal_fmt, pixel_fmt, &frame.data[y_len + uv_len..y_len + 2 * uv_len], reallocate);
+        upload_single_plane(gl, res.tex_y, w as i32, h as i32, internal_fmt, pixel_fmt, &frame.data[..y_len], reallocate);
+        upload_single_plane(gl, res.tex_u, cw as i32, ch as i32, internal_fmt, pixel_fmt, &frame.data[y_len..y_len + uv_len], reallocate);
+        upload_single_plane(gl, res.tex_v, cw as i32, ch as i32, internal_fmt, pixel_fmt, &frame.data[y_len + uv_len..y_len + 2 * uv_len], reallocate);
         gl.bind_texture(glow::TEXTURE_2D, None);
     }
-    target.allocated_size = [frame.width, frame.height];
+    res.allocated_size = [frame.width, frame.height];
 }
 
 #[allow(clippy::too_many_arguments)]

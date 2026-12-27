@@ -37,10 +37,6 @@ pub(super) const FRAG_SHADER: &str = r#"
 uniform sampler2D u_tex_y;
 uniform sampler2D u_tex_u;
 uniform sampler2D u_tex_v;
-uniform sampler2D u_prev_tex_y;
-uniform sampler2D u_prev_tex_u;
-uniform sampler2D u_prev_tex_v;
-uniform float u_blend_alpha;
 uniform vec4 u_yuv_scale;
 uniform vec4 u_chroma_coeffs;
 
@@ -56,25 +52,9 @@ uniform vec4 u_chroma_coeffs;
 #endif
 
 void main() {
-    float y_raw;
-    float u_raw;
-    float v_raw;
-
-    if (u_blend_alpha < 0.999) {
-        float cy_raw = SAMPLE2D(u_tex_y, v_uv).r;
-        float cu_raw = SAMPLE2D(u_tex_u, v_uv).r;
-        float cv_raw = SAMPLE2D(u_tex_v, v_uv).r;
-        float py_raw = SAMPLE2D(u_prev_tex_y, v_uv).r;
-        float pu_raw = SAMPLE2D(u_prev_tex_u, v_uv).r;
-        float pv_raw = SAMPLE2D(u_prev_tex_v, v_uv).r;
-        y_raw = mix(py_raw, cy_raw, u_blend_alpha);
-        u_raw = mix(pu_raw, cu_raw, u_blend_alpha);
-        v_raw = mix(pv_raw, cv_raw, u_blend_alpha);
-    } else {
-        y_raw = SAMPLE2D(u_tex_y, v_uv).r;
-        u_raw = SAMPLE2D(u_tex_u, v_uv).r;
-        v_raw = SAMPLE2D(u_tex_v, v_uv).r;
-    }
+    float y_raw = SAMPLE2D(u_tex_y, v_uv).r;
+    float u_raw = SAMPLE2D(u_tex_u, v_uv).r;
+    float v_raw = SAMPLE2D(u_tex_v, v_uv).r;
 
     float y = (y_raw - u_yuv_scale.x) * u_yuv_scale.y;
     float u = (u_raw - u_yuv_scale.z) * u_yuv_scale.w;
