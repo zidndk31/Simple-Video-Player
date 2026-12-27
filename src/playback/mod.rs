@@ -6,8 +6,6 @@ mod engine;
 mod frame_blend;
 mod fsr;
 mod gl_shaders;
-mod memc;
-mod memc_shaders;
 mod seek;
 mod video_gl;
 mod yuv_color;

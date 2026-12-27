@@ -5,19 +5,67 @@ use std::time::Instant;
 pub enum InterpolationStatus {
     Off,
     Ready,
-    MemcActive,
-    LinearFallback,
+    Active,
 }
 
 impl InterpolationStatus {
     pub fn info_label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::Ready => "OpenGL MEMC (Ready)",
-            Self::MemcActive => "OpenGL MEMC (Optical Flow)",
-            Self::LinearFallback => "OpenGL Linear (Fallback)",
+            Self::Ready => "OpenGL Linear (Ready)",
+            Self::Active => "OpenGL Linear (Blending)",
         }
     }
+}
+
+pub(super) const SCENE_THUMB_W: usize = 32;
+pub(super) const SCENE_THUMB_H: usize = 18;
+pub(super) const SCENE_THUMB_LEN: usize = SCENE_THUMB_W * SCENE_THUMB_H;
+
+/// Extract a center-aligned `32x18` luma thumbnail from a Y plane for fast scene-cut detection.
+pub(super) fn extract_luma_thumb(
+    y_plane: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<[u8; SCENE_THUMB_LEN]> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let needed = w.checked_mul(h)?;
+    if y_plane.len() < needed {
+        return None;
+    }
+    let mut thumb = [0_u8; SCENE_THUMB_LEN];
+    for ty in 0..SCENE_THUMB_H {
+        let sy = (((ty * 2 + 1) * h) / (2 * SCENE_THUMB_H)).min(h - 1);
+        let row = sy * w;
+        for tx in 0..SCENE_THUMB_W {
+            let sx = (((tx * 2 + 1) * w) / (2 * SCENE_THUMB_W)).min(w - 1);
+            thumb[ty * SCENE_THUMB_W + tx] = y_plane[row + sx];
+        }
+    }
+    Some(thumb)
+}
+
+/// Return `true` when two consecutive `32x18` luma thumbnails indicate a global scene cut.
+pub(super) fn detect_scene_cut(
+    prev: &[u8; SCENE_THUMB_LEN],
+    curr: &[u8; SCENE_THUMB_LEN],
+) -> bool {
+    let mut abs_sum: u32 = 0;
+    let mut changed: usize = 0;
+    for (&a, &b) in prev.iter().zip(curr.iter()) {
+        let diff = a.abs_diff(b);
+        abs_sum += diff as u32;
+        if diff >= 36 {
+            changed += 1;
+        }
+    }
+    let mad = abs_sum as f32 / (SCENE_THUMB_LEN as f32 * 255.0_f32);
+    let changed_ratio = changed as f32 / SCENE_THUMB_LEN as f32;
+    mad >= 0.18_f32 || (mad >= 0.13_f32 && changed_ratio >= 0.55_f32)
 }
 
 /// Rolling-window meter tracking actual OpenGL video frames presented per second.
@@ -251,3 +299,7 @@ impl FrameBlendState {
         self.enabled && self.is_playing
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/playback/frame_blend_tests.rs"]
+mod tests;

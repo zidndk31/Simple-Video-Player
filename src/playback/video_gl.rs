@@ -1,12 +1,12 @@
 use super::clock::{release_frame_buffer, FramePool, VideoFrame};
 use super::frame_blend::{
-    should_record_render_fps, FrameBlendState, InterpolationStatus, RenderFpsMeter,
+    detect_scene_cut, extract_luma_thumb, should_record_render_fps, FrameBlendState,
+    InterpolationStatus, RenderFpsMeter, SCENE_THUMB_LEN,
 };
 use super::fsr::{
     bind_fs_quad_attribs, link_program, rotated_dimensions, FsrPipeline, FsrStatus,
 };
 use super::gl_shaders::{FRAG_SHADER, VERT_SHADER};
-use super::memc::{detect_scene_cut, extract_luma_thumb, MemcPipeline, SCENE_THUMB_LEN};
 pub use super::yuv_color::{rotation_quarters_cos_sin, YuvColorParams};
 use crate::ffmpeg::MediaInfo;
 use eframe::egui;
@@ -31,7 +31,6 @@ struct GlResources {
     a_uv: u32,
     u_rot_cs: Option<glow::UniformLocation>,
     u_blend_alpha: Option<glow::UniformLocation>,
-    u_memc_strength: Option<glow::UniformLocation>,
     u_yuv_scale: Option<glow::UniformLocation>,
     u_chroma_coeffs: Option<glow::UniformLocation>,
     planes: [YuvPlaneSet; 2],
@@ -40,11 +39,10 @@ struct GlResources {
     uploaded_color: Option<YuvColorParams>,
     uploaded_rot_quarters: Option<u8>,
     uploaded_blend_alpha: Option<f32>,
-    uploaded_memc_strength: Option<f32>,
 }
 
 /// GPU-accelerated planar `yuv420p` video renderer backed by three single-channel OpenGL textures,
-/// with optional Optical Flow (MEMC) / linear frame interpolation and AMD FidelityFX FSR 1.0.
+/// with optional temporal linear frame blending and AMD FidelityFX FSR 1.0.
 pub struct YuvGlRenderer {
     gl_res: Option<GlResources>,
     init_failed: bool,
@@ -52,8 +50,6 @@ pub struct YuvGlRenderer {
     fsr_init_failed: bool,
     fsr_enabled: bool,
     fsr_status: FsrStatus,
-    memc_pipeline: Option<MemcPipeline>,
-    memc_init_failed: bool,
     interpolation_status: InterpolationStatus,
     fps_meter: RenderFpsMeter,
     frame_blend: FrameBlendState,
@@ -74,8 +70,6 @@ impl YuvGlRenderer {
             fsr_init_failed: false,
             fsr_enabled: false,
             fsr_status: FsrStatus::Off,
-            memc_pipeline: None,
-            memc_init_failed: false,
             interpolation_status: InterpolationStatus::Off,
             fps_meter: RenderFpsMeter::new(),
             frame_blend: FrameBlendState::new(),
@@ -93,12 +87,18 @@ impl YuvGlRenderer {
     }
 
     fn enabled_interp_idle_status(&self) -> InterpolationStatus {
-        if !self.frame_blend.is_enabled() {
-            InterpolationStatus::Off
-        } else if self.memc_init_failed {
-            InterpolationStatus::LinearFallback
-        } else {
+        if self.frame_blend.is_enabled() {
             InterpolationStatus::Ready
+        } else {
+            InterpolationStatus::Off
+        }
+    }
+
+    fn update_interp_status_after_upload(&mut self, continuous: bool) {
+        if !self.frame_blend.is_enabled() {
+            self.interpolation_status = InterpolationStatus::Off;
+        } else if continuous {
+            self.interpolation_status = InterpolationStatus::Active;
         }
     }
 
@@ -112,9 +112,6 @@ impl YuvGlRenderer {
         self.frame_blend.reset();
         self.last_luma_thumb = None;
         self.fps_meter.reset();
-        if let Some(memc) = self.memc_pipeline.as_mut() {
-            memc.invalidate();
-        }
         self.interpolation_status = self.enabled_interp_idle_status();
         let cw = if info.coded_width > 0 { info.coded_width } else { info.width };
         let ch = if info.coded_height > 0 { info.coded_height } else { info.height };
@@ -140,15 +137,12 @@ impl YuvGlRenderer {
         }
     }
 
-    /// Toggle OpenGL shader frame interpolation (MEMC Optical Flow with automatic Linear fallback).
+    /// Toggle OpenGL shader temporal linear frame blending.
     pub fn set_frame_blend_enabled(&mut self, enabled: bool) {
         let changed = self.frame_blend.set_enabled(enabled);
         self.interpolation_status = self.enabled_interp_idle_status();
         if changed {
             self.last_luma_thumb = None;
-            if let Some(memc) = self.memc_pipeline.as_mut() {
-                memc.invalidate();
-            }
             if let Some(fsr) = self.fsr_pipeline.as_mut() {
                 fsr.mark_dirty();
             }
@@ -172,9 +166,6 @@ impl YuvGlRenderer {
     pub fn invalidate_blend_history(&mut self) {
         self.frame_blend.reset();
         self.last_luma_thumb = None;
-        if let Some(memc) = self.memc_pipeline.as_mut() {
-            memc.invalidate();
-        }
         self.interpolation_status = self.enabled_interp_idle_status();
         if let Some(fsr) = self.fsr_pipeline.as_mut() {
             fsr.mark_dirty();
@@ -191,9 +182,6 @@ impl YuvGlRenderer {
         if !is_playing {
             self.last_luma_thumb = None;
             self.fps_meter.reset();
-            if let Some(memc) = self.memc_pipeline.as_mut() {
-                memc.invalidate();
-            }
             self.interpolation_status = self.enabled_interp_idle_status();
         }
     }
@@ -240,35 +228,6 @@ impl YuvGlRenderer {
         self.has_uploaded_frame || self.pending_frame.is_some()
     }
 
-    fn run_memc_estimate(&mut self, gl: &glow::Context, size: [u32; 2], prev_y: glow::Texture, curr_y: glow::Texture) {
-        if self.memc_init_failed {
-            self.interpolation_status = InterpolationStatus::LinearFallback;
-            return;
-        }
-        if self.memc_pipeline.is_none() {
-            match unsafe { MemcPipeline::new(gl) } {
-                Ok(pipe) => self.memc_pipeline = Some(pipe),
-                Err(_) => {
-                    self.memc_init_failed = true;
-                    self.interpolation_status = InterpolationStatus::LinearFallback;
-                    return;
-                }
-            }
-        }
-        if let Some(memc) = self.memc_pipeline.as_mut() {
-            match unsafe { memc.estimate(gl, size, prev_y, curr_y) } {
-                Ok(_) => self.interpolation_status = InterpolationStatus::MemcActive,
-                Err(_) => {
-                    self.memc_init_failed = true;
-                    if let Some(broken) = self.memc_pipeline.take() {
-                        unsafe { broken.destroy(gl); }
-                    }
-                    self.interpolation_status = InterpolationStatus::LinearFallback;
-                }
-            }
-        }
-    }
-
     pub fn paint(&mut self, info: &egui::PaintCallbackInfo, gl: &glow::Context) {
         if !self.ensure_gl(gl) {
             return;
@@ -288,7 +247,6 @@ impl YuvGlRenderer {
             };
             self.last_luma_thumb = next_thumb;
 
-            let mut estimate_args: Option<([u32; 2], glow::Texture, glow::Texture)> = None;
             if let Some(res) = self.gl_res.as_mut() {
                 let same_dims =
                     res.planes[res.curr_slot].allocated_size == [frame.width, frame.height];
@@ -303,19 +261,10 @@ impl YuvGlRenderer {
                 unsafe { upload_yuv_planes(gl, res, &frame); }
                 self.has_uploaded_frame = true;
                 uploaded_new_frame = true;
-                if continuous {
-                    let prev_y = res.planes[1 - res.curr_slot].tex_y;
-                    let curr_y = res.planes[res.curr_slot].tex_y;
-                    estimate_args = Some(([frame.width, frame.height], prev_y, curr_y));
-                } else if let Some(memc) = self.memc_pipeline.as_mut() {
-                    memc.invalidate();
-                }
+                self.update_interp_status_after_upload(continuous);
                 if let Some(fsr) = self.fsr_pipeline.as_mut() {
                     fsr.mark_dirty();
                 }
-            }
-            if let Some((sz, prev_y, curr_y)) = estimate_args {
-                self.run_memc_estimate(gl, sz, prev_y, curr_y);
             }
             if let Some(pool) = pool {
                 release_frame_buffer(&pool, frame.data);
@@ -341,16 +290,6 @@ impl YuvGlRenderer {
                 fsr.mark_dirty();
             }
         }
-        let flow_tex = if use_prev_slot && !self.memc_init_failed {
-            self.memc_pipeline.as_ref().and_then(|m| m.flow_texture())
-        } else {
-            None
-        };
-        if flow_tex.is_some() {
-            self.interpolation_status = InterpolationStatus::MemcActive;
-        } else if self.frame_blend.is_enabled() && self.memc_init_failed {
-            self.interpolation_status = InterpolationStatus::LinearFallback;
-        }
 
         let vp = [vp_px.left_px, vp_px.from_bottom_px, vp_px.width_px, vp_px.height_px];
         let clip = [clip_px.left_px, clip_px.from_bottom_px, clip_px.width_px, clip_px.height_px];
@@ -371,7 +310,7 @@ impl YuvGlRenderer {
                 let src_size = rotated_dimensions(cur_size[0], cur_size[1], rot_q);
                 match unsafe {
                     fsr.render(gl, src_size, vp, clip, |gl| {
-                        draw_yuv_quad(gl, res, rot_q, color_params, blend_alpha, use_prev_slot, flow_tex);
+                        draw_yuv_quad(gl, res, rot_q, color_params, blend_alpha, use_prev_slot);
                     })
                 } {
                     Ok(status) => {
@@ -397,13 +336,13 @@ impl YuvGlRenderer {
                 gl.disable(glow::BLEND);
                 gl.disable(glow::DEPTH_TEST);
                 gl.disable(glow::CULL_FACE);
-                draw_yuv_quad(gl, res, rot_q, color_params, blend_alpha, use_prev_slot, flow_tex);
+                draw_yuv_quad(gl, res, rot_q, color_params, blend_alpha, use_prev_slot);
             }
 
             // Restore GL state expected by subsequent `egui_glow` primitives (overlays, toasts, borders).
             for unit in [
-                glow::TEXTURE6, glow::TEXTURE5, glow::TEXTURE4,
-                glow::TEXTURE3, glow::TEXTURE2, glow::TEXTURE1, glow::TEXTURE0,
+                glow::TEXTURE5, glow::TEXTURE4, glow::TEXTURE3,
+                glow::TEXTURE2, glow::TEXTURE1, glow::TEXTURE0,
             ] {
                 gl.active_texture(unit);
                 gl.bind_texture(glow::TEXTURE_2D, None);
@@ -421,9 +360,6 @@ impl YuvGlRenderer {
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
-        if let Some(memc) = self.memc_pipeline.take() {
-            unsafe { memc.destroy(gl); }
-        }
         if let Some(fsr) = self.fsr_pipeline.take() {
             unsafe { fsr.destroy(gl); }
         }
@@ -486,7 +422,6 @@ unsafe fn draw_yuv_quad(
     color_params: YuvColorParams,
     blend_alpha: f32,
     use_prev_slot: bool,
-    flow_tex: Option<glow::Texture>,
 ) {
     unsafe {
         gl.use_program(Some(res.program));
@@ -507,16 +442,10 @@ unsafe fn draw_yuv_quad(
             gl.uniform_1_f32(res.u_blend_alpha.as_ref(), blend_alpha);
             res.uploaded_blend_alpha = Some(blend_alpha);
         }
-        let memc_strength = if flow_tex.is_some() { 1.0_f32 } else { 0.0_f32 };
-        if res.uploaded_memc_strength != Some(memc_strength) {
-            gl.uniform_1_f32(res.u_memc_strength.as_ref(), memc_strength);
-            res.uploaded_memc_strength = Some(memc_strength);
-        }
 
         let curr = res.planes[res.curr_slot];
         // Bind complete fallback textures so OpenGL Core profiles never sample incomplete units.
         let prev = if use_prev_slot { res.planes[1 - res.curr_slot] } else { curr };
-        let flow = flow_tex.unwrap_or(curr.tex_y);
 
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(curr.tex_y));
@@ -530,8 +459,6 @@ unsafe fn draw_yuv_quad(
         gl.bind_texture(glow::TEXTURE_2D, Some(prev.tex_u));
         gl.active_texture(glow::TEXTURE5);
         gl.bind_texture(glow::TEXTURE_2D, Some(prev.tex_v));
-        gl.active_texture(glow::TEXTURE6);
-        gl.bind_texture(glow::TEXTURE_2D, Some(flow));
 
         if let Some(vao) = res.vao {
             gl.bind_vertex_array(Some(vao));
@@ -586,7 +513,6 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
 
         let planes = [create_plane_set(gl)?, create_plane_set(gl)?];
         let u_blend_alpha = gl.get_uniform_location(program, "u_blend_alpha");
-        let u_memc_strength = gl.get_uniform_location(program, "u_memc_strength");
         let u_rot_cs = gl.get_uniform_location(program, "u_rot_cs");
         let u_yuv_scale = gl.get_uniform_location(program, "u_yuv_scale");
         let u_chroma_coeffs = gl.get_uniform_location(program, "u_chroma_coeffs");
@@ -596,23 +522,20 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
         for (name, unit) in [
             ("u_tex_y", 0), ("u_tex_u", 1), ("u_tex_v", 2),
             ("u_prev_tex_y", 3), ("u_prev_tex_u", 4), ("u_prev_tex_v", 5),
-            ("u_flow_tex", 6),
         ] {
             gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit);
         }
         gl.uniform_1_f32(u_blend_alpha.as_ref(), 1.0);
-        gl.uniform_1_f32(u_memc_strength.as_ref(), 0.0);
         gl.uniform_2_f32(u_rot_cs.as_ref(), 1.0, 0.0);
         gl.use_program(None);
 
         Ok(GlResources {
             program, vao, vbo, a_pos, a_uv,
-            u_rot_cs, u_blend_alpha, u_memc_strength, u_yuv_scale, u_chroma_coeffs,
+            u_rot_cs, u_blend_alpha, u_yuv_scale, u_chroma_coeffs,
             planes, curr_slot: 0, use_r8: is_new,
             uploaded_color: None,
             uploaded_rot_quarters: Some(0),
             uploaded_blend_alpha: Some(1.0),
-            uploaded_memc_strength: Some(0.0),
         })
     }
 }

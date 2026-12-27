@@ -30,7 +30,7 @@ impl VideoPlayerApp {
             renderer.set_frame_blend_enabled(next);
         }
         self.show_toast(if next {
-            "프레임보간: ON (OpenGL MEMC)"
+            "프레임보간: ON (OpenGL Linear)"
         } else {
             "프레임보간: OFF"
         });
@@ -242,12 +242,12 @@ impl VideoPlayerApp {
                                         )
                                     } else {
                                         format!(
-                                            "프레임보간: ON ({})\n드라이버 등록 없이 앱 셰이더에서 직접 보간합니다.",
+                                            "프레임보간: ON ({})\n왜곡 없이 인접 프레임을 시간축으로 부드럽게 블렌딩합니다.",
                                             interp_status.info_label()
                                         )
                                     }
                                 } else {
-                                    "프레임보간: OFF\n켜면 OpenGL 셰이더 Optical Flow (MEMC) 보간을 활성화합니다."
+                                    "프레임보간: OFF\n켜면 OpenGL 시간축 프레임 블렌딩(Linear)을 활성화합니다."
                                         .to_string()
                                 };
                                 if interp_resp.on_hover_text(interp_tip).clicked() {

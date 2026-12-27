@@ -468,7 +468,7 @@ fn test_ffmpeg_missing_and_auto_install_ui_lifecycle() {
         .as_ref()
         .is_some_and(|(msg, _)| msg.contains("FSR 1.0: Off")));
 
-    // 6. Bottom bar `프레임보간` toggle uses cross-platform OpenGL MEMC on all OSes.
+    // 6. Bottom bar `프레임보간` toggle uses cross-platform OpenGL Linear blending on all OSes.
     assert!(!app.frame_interpolation_enabled);
     assert_eq!(
         app.frame_interpolation_status(),
@@ -486,7 +486,7 @@ fn test_ffmpeg_missing_and_auto_install_ui_lifecycle() {
     assert!(app
         .toast_text
         .as_ref()
-        .is_some_and(|(msg, _)| msg.contains("OpenGL MEMC")));
+        .is_some_and(|(msg, _)| msg.contains("OpenGL Linear")));
 
     app.show_info = true;
     for size in [vec2(1120.0, 700.0), vec2(560.0, 500.0), vec2(360.0, 360.0)] {

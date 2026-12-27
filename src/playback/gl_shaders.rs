@@ -40,9 +40,7 @@ uniform sampler2D u_tex_v;
 uniform sampler2D u_prev_tex_y;
 uniform sampler2D u_prev_tex_u;
 uniform sampler2D u_prev_tex_v;
-uniform sampler2D u_flow_tex;
 uniform float u_blend_alpha;
-uniform float u_memc_strength;
 uniform vec4 u_yuv_scale;
 uniform vec4 u_chroma_coeffs;
 
@@ -63,74 +61,15 @@ void main() {
     float v_raw;
 
     if (u_blend_alpha < 0.999) {
-        if (u_memc_strength > 0.5) {
-            float alpha = u_blend_alpha;
-            vec4 f = SAMPLE2D(u_flow_tex, v_uv);
-            vec2 flow = f.xy;
-            float conf = f.z;
-
-            float py0 = SAMPLE2D(u_prev_tex_y, v_uv).r;
-            float cy0 = SAMPLE2D(u_tex_y, v_uv).r;
-            float static_err = abs(py0 - cy0);
-            float nearest_t = smoothstep(0.38, 0.62, alpha);
-
-            if (dot(flow, flow) < 1e-10) {
-                float t0 = mix(alpha, nearest_t, smoothstep(0.035, 0.10, static_err));
-                float pu0 = SAMPLE2D(u_prev_tex_u, v_uv).r;
-                float cu0 = SAMPLE2D(u_tex_u, v_uv).r;
-                float pv0 = SAMPLE2D(u_prev_tex_v, v_uv).r;
-                float cv0 = SAMPLE2D(u_tex_v, v_uv).r;
-                y_raw = mix(py0, cy0, t0);
-                u_raw = mix(pu0, cu0, t0);
-                v_raw = mix(pv0, cv0, t0);
-            } else {
-                vec2 uv_prev = clamp(v_uv - flow * alpha, vec2(0.0), vec2(1.0));
-                vec2 uv_curr = clamp(v_uv + flow * (1.0 - alpha), vec2(0.0), vec2(1.0));
-
-                float py = SAMPLE2D(u_prev_tex_y, uv_prev).r;
-                float cy = SAMPLE2D(u_tex_y, uv_curr).r;
-                float pu = SAMPLE2D(u_prev_tex_u, uv_prev).r;
-                float cu = SAMPLE2D(u_tex_u, uv_curr).r;
-                float pv = SAMPLE2D(u_prev_tex_v, uv_prev).r;
-                float cv = SAMPLE2D(u_tex_v, uv_curr).r;
-
-                float warp_err = abs(py - cy) + 0.5 * (abs(pu - cu) + abs(pv - cv));
-                float mismatch = smoothstep(0.035, 0.11, warp_err);
-                float t_warp = mix(alpha, nearest_t, mismatch);
-
-                y_raw = mix(py, cy, t_warp);
-                u_raw = mix(pu, cu, t_warp);
-                v_raw = mix(pv, cv, t_warp);
-
-                float static_match = 1.0 - smoothstep(0.014, 0.036, static_err);
-                float warp_worse = smoothstep(static_err + 0.008, static_err + 0.032, warp_err);
-                float use_static = static_match * warp_worse;
-                float low_conf = 1.0 - smoothstep(0.15, 0.45, conf);
-                float bad_flow = low_conf * smoothstep(0.025, 0.075, warp_err);
-                float fallback_w = clamp(max(use_static, bad_flow), 0.0, 1.0);
-
-                if (fallback_w > 0.001) {
-                    float pu0 = SAMPLE2D(u_prev_tex_u, v_uv).r;
-                    float cu0 = SAMPLE2D(u_tex_u, v_uv).r;
-                    float pv0 = SAMPLE2D(u_prev_tex_v, v_uv).r;
-                    float cv0 = SAMPLE2D(u_tex_v, v_uv).r;
-                    float t_fb = mix(alpha, nearest_t, smoothstep(0.035, 0.10, static_err));
-                    y_raw = mix(y_raw, mix(py0, cy0, t_fb), fallback_w);
-                    u_raw = mix(u_raw, mix(pu0, cu0, t_fb), fallback_w);
-                    v_raw = mix(v_raw, mix(pv0, cv0, t_fb), fallback_w);
-                }
-            }
-        } else {
-            y_raw = SAMPLE2D(u_tex_y, v_uv).r;
-            u_raw = SAMPLE2D(u_tex_u, v_uv).r;
-            v_raw = SAMPLE2D(u_tex_v, v_uv).r;
-            float py_raw = SAMPLE2D(u_prev_tex_y, v_uv).r;
-            float pu_raw = SAMPLE2D(u_prev_tex_u, v_uv).r;
-            float pv_raw = SAMPLE2D(u_prev_tex_v, v_uv).r;
-            y_raw = mix(py_raw, y_raw, u_blend_alpha);
-            u_raw = mix(pu_raw, u_raw, u_blend_alpha);
-            v_raw = mix(pv_raw, v_raw, u_blend_alpha);
-        }
+        float cy_raw = SAMPLE2D(u_tex_y, v_uv).r;
+        float cu_raw = SAMPLE2D(u_tex_u, v_uv).r;
+        float cv_raw = SAMPLE2D(u_tex_v, v_uv).r;
+        float py_raw = SAMPLE2D(u_prev_tex_y, v_uv).r;
+        float pu_raw = SAMPLE2D(u_prev_tex_u, v_uv).r;
+        float pv_raw = SAMPLE2D(u_prev_tex_v, v_uv).r;
+        y_raw = mix(py_raw, cy_raw, u_blend_alpha);
+        u_raw = mix(pu_raw, cu_raw, u_blend_alpha);
+        v_raw = mix(pv_raw, cv_raw, u_blend_alpha);
     } else {
         y_raw = SAMPLE2D(u_tex_y, v_uv).r;
         u_raw = SAMPLE2D(u_tex_u, v_uv).r;

@@ -241,15 +241,19 @@ fn test_yuv_gl_renderer_recycles_replaced_pending_frames_and_resets_for_media() 
         "u_prev_tex_y",
         "u_prev_tex_u",
         "u_prev_tex_v",
-        "u_flow_tex",
         "u_blend_alpha",
-        "u_memc_strength",
         "u_yuv_scale",
         "u_chroma_coeffs",
     ] {
         assert!(
             VERT_SHADER.contains(uniform) || FRAG_SHADER.contains(uniform),
             "shader source missing required uniform `{uniform}`"
+        );
+    }
+    for removed in ["u_flow_tex", "u_memc_strength"] {
+        assert!(
+            !FRAG_SHADER.contains(removed),
+            "FRAG_SHADER must not retain removed MEMC uniform `{removed}`"
         );
     }
 }
@@ -328,6 +332,16 @@ fn test_linear_frame_blend_alpha_and_state_transitions() {
     r.invalidate_blend_history();
     assert!(r.is_frame_blend_enabled());
     assert_eq!(r.interpolation_status(), InterpolationStatus::Ready);
+
+    // Once active blending starts, a transient scene-cut skip (`continuous = false`)
+    // must keep `Active` instead of flickering back to `Ready` in the Info panel.
+    r.update_interp_status_after_upload(true);
+    assert_eq!(r.interpolation_status(), InterpolationStatus::Active);
+    r.update_interp_status_after_upload(false);
+    assert_eq!(r.interpolation_status(), InterpolationStatus::Active);
+    r.set_playback_state(false, 24.0, 1.0);
+    assert_eq!(r.interpolation_status(), InterpolationStatus::Ready);
+    r.set_playback_state(true, 24.0, 1.0);
 
     // Cached scene-cut thumbnail must clear on reset, invalidation, toggle, and pause.
     let dummy_thumb = [42_u8; SCENE_THUMB_LEN];

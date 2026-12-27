@@ -1,96 +1,5 @@
 use super::*;
-use crate::playback::frame_blend::{InterpolationStatus, RenderFpsMeter};
-use crate::playback::gl_shaders::FSR_VERT_SHADER;
-use std::time::{Duration, Instant};
-
-#[test]
-fn test_compute_memc_pyramid_sizes() {
-    assert_eq!(compute_memc_pyramid_sizes(0, 1080), ([0, 0], [0, 0], [0, 0]));
-    assert_eq!(compute_memc_pyramid_sizes(1920, 0), ([0, 0], [0, 0], [0, 0]));
-
-    // 4K & 1080p landscape cap longest fine side at 480 preserving 16:9 ratio across 3 levels.
-    assert_eq!(
-        compute_memc_pyramid_sizes(3840, 2160),
-        ([480, 270], [240, 135], [120, 68])
-    );
-    assert_eq!(
-        compute_memc_pyramid_sizes(1920, 1080),
-        ([480, 270], [240, 135], [120, 68])
-    );
-
-    // 4K portrait preserves 9:16 ratio symmetrically.
-    assert_eq!(
-        compute_memc_pyramid_sizes(2160, 3840),
-        ([270, 480], [135, 240], [68, 120])
-    );
-
-    // Small videos are never upscaled, while mid/coarse stay >= 16 and <= parent.
-    assert_eq!(
-        compute_memc_pyramid_sizes(240, 136),
-        ([240, 136], [120, 68], [60, 34])
-    );
-    assert_eq!(
-        compute_memc_pyramid_sizes(24, 24),
-        ([24, 24], [16, 16], [16, 16])
-    );
-    assert_eq!(
-        compute_memc_pyramid_sizes(12, 12),
-        ([12, 12], [12, 12], [12, 12])
-    );
-}
-
-#[test]
-fn test_memc_shader_uniforms_and_attributes_stay_in_sync() {
-    for attr in ["a_pos", "a_uv"] {
-        assert!(
-            FSR_VERT_SHADER.contains(attr),
-            "FSR_VERT_SHADER missing attribute `{attr}`"
-        );
-    }
-
-    let checks: &[(&str, &str, &[&str])] = &[
-        (
-            "MEMC_LUMA_FRAG_SHADER",
-            MEMC_LUMA_FRAG_SHADER,
-            &["u_prev_y", "u_curr_y", "u_inv_dst_size"],
-        ),
-        (
-            "MEMC_DOWN_FRAG_SHADER",
-            MEMC_DOWN_FRAG_SHADER,
-            &["u_luma_tex", "u_inv_src_size"],
-        ),
-        (
-            "MEMC_COARSE_FRAG_SHADER",
-            MEMC_COARSE_FRAG_SHADER,
-            &["u_luma_tex", "u_inv_size"],
-        ),
-        (
-            "MEMC_FINE_FRAG_SHADER",
-            MEMC_FINE_FRAG_SHADER,
-            &[
-                "u_luma_tex",
-                "u_coarse_flow",
-                "u_inv_size",
-                "u_coarse_inv_size",
-                "u_subpixel_enable",
-            ],
-        ),
-        (
-            "MEMC_SMOOTH_FRAG_SHADER",
-            MEMC_SMOOTH_FRAG_SHADER,
-            &["u_flow_tex", "u_luma_tex", "u_inv_size"],
-        ),
-    ];
-
-    for (name, src, uniforms) in checks {
-        for uniform in *uniforms {
-            assert!(
-                src.contains(uniform),
-                "{name} missing required uniform `{uniform}`"
-            );
-        }
-    }
-}
+use std::time::Duration;
 
 #[test]
 fn test_render_fps_meter_ramp_steady_idle_and_reset() {
@@ -133,21 +42,18 @@ fn test_render_fps_meter_ramp_steady_idle_and_reset() {
 #[test]
 fn test_interpolation_status_info_labels() {
     assert_eq!(InterpolationStatus::Off.info_label(), "Off");
-    assert_eq!(InterpolationStatus::Ready.info_label(), "OpenGL MEMC (Ready)");
     assert_eq!(
-        InterpolationStatus::MemcActive.info_label(),
-        "OpenGL MEMC (Optical Flow)"
+        InterpolationStatus::Ready.info_label(),
+        "OpenGL Linear (Ready)"
     );
     assert_eq!(
-        InterpolationStatus::LinearFallback.info_label(),
-        "OpenGL Linear (Fallback)"
+        InterpolationStatus::Active.info_label(),
+        "OpenGL Linear (Blending)"
     );
 }
 
 #[test]
 fn test_should_record_render_fps_filters_redundant_ui_repaints() {
-    use crate::playback::frame_blend::should_record_render_fps;
-
     // New decoded frame uploaded (interpolation off or on) always counts.
     assert!(should_record_render_fps(true, false, false));
     // Redundant UI repaint (mouse move, toast, timer) with interpolation off must NOT count.
@@ -210,20 +116,4 @@ fn test_extract_luma_thumb_and_scene_cut_detection() {
     let thumb_a = extract_luma_thumb(&lb_a, w, h).expect("thumb_a");
     let thumb_b = extract_luma_thumb(&lb_b, w, h).expect("thumb_b");
     assert!(detect_scene_cut(&thumb_a, &thumb_b));
-}
-
-#[test]
-fn test_memc_synthesis_shader_has_anti_smudge_guards() {
-    use crate::playback::gl_shaders::FRAG_SHADER;
-
-    for token in ["warp_err", "static_err", "nearest_t", "use_static", "bad_flow"] {
-        assert!(
-            FRAG_SHADER.contains(token),
-            "FRAG_SHADER missing anti-smudge guard `{token}`"
-        );
-    }
-    assert!(
-        !FRAG_SHADER.contains("f.xy * f.z"),
-        "FRAG_SHADER must not scale flow vector by confidence"
-    );
 }
